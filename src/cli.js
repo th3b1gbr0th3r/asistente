@@ -56,6 +56,7 @@ function parseCliArgs(argv) {
     status: false,
     tasks: false,
     notify: false,
+    notifyImage: null,
     help: false,
     agentId: null,
     textParts: [],
@@ -75,6 +76,9 @@ function parseCliArgs(argv) {
       opts.tasks = true;
     } else if (arg === '--notify') {
       opts.notify = true;
+    } else if (arg === '--notify-image' && argv[i + 1]) {
+      opts.notifyImage = argv[i + 1];
+      i += 1;
     } else if (arg === '--help' || arg === '-h') {
       opts.help = true;
     } else if (arg === '--agent' && argv[i + 1]) {
@@ -109,6 +113,7 @@ function printHelp() {
       '  --status       Muestra el estado del servicio en JSON o texto',
       '  --tasks        Muestra las tareas activas en curso',
       '  --notify       Envía un aviso directo al chat "Tú" de WhatsApp',
+      '  --notify-image <ruta> [texto]  Envía una imagen de data/ al chat "Tú" de WhatsApp',
       '  --standalone   Ejecuta sin conectar al daemon en segundo plano',
       '  -h, --help     Muestra esta ayuda',
     ].join('\n')
@@ -248,6 +253,23 @@ async function main() {
         const secs = Math.max(0, Math.round((Date.now() - t.startedAt) / 1000));
         console.log(`• [${t.source}] ${t.summary} — ${t.currentStep} (${secs}s)`);
       }
+    }
+    return;
+  }
+
+  if (opts.notifyImage) {
+    const caption = opts.textParts.join(' ').trim();
+    const { statusCode, data } = await ipcRequest('POST', '/notify-image', {
+      imagePath: opts.notifyImage,
+      caption,
+    });
+    if (statusCode >= 400 || !data.ok) {
+      throw new Error(data.error || `Error HTTP ${statusCode}`);
+    }
+    if (opts.json) {
+      console.log(JSON.stringify(data, null, 2));
+    } else {
+      console.log('✅ Imagen enviada a WhatsApp.');
     }
     return;
   }

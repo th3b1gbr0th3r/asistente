@@ -96,6 +96,28 @@ export async function startIpcServer(core, socketPath = config.socketPath) {
         return;
       }
 
+      if (req.method === 'POST' && url.pathname === '/notify-image') {
+        const body = await readJsonBody(req);
+        const imagePath = String(body?.imagePath || '').trim();
+        const caption = String(body?.caption || '').trim();
+        if (!imagePath) {
+          sendJson(res, 400, { ok: false, error: 'El campo "imagePath" es obligatorio.' });
+          return;
+        }
+        const resolved = path.resolve(imagePath);
+        if (!resolved.startsWith(`${config.dataDir}${path.sep}`)) {
+          sendJson(res, 403, { ok: false, error: 'Solo se permiten imágenes dentro de data/.' });
+          return;
+        }
+        if (!fs.existsSync(resolved)) {
+          sendJson(res, 404, { ok: false, error: 'Imagen no encontrada.' });
+          return;
+        }
+        const resNotify = await core.notifyWhatsAppImage(resolved, caption);
+        sendJson(res, resNotify.ok ? 200 : 503, resNotify);
+        return;
+      }
+
       if (req.method === 'POST' && url.pathname === '/message') {
         const body = await readJsonBody(req);
         const text = String(body?.text || '').trim();
