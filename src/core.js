@@ -4,6 +4,12 @@ import { config, getAuthorizedEnvStatus } from './config.js';
 import { executeApprovedCommand } from './executor.js';
 import { LongTermMemory } from './memory.js';
 import { ApprovalStore, redactSecrets, writeAuditLog } from './security.js';
+import {
+  classifyZeroGeminiQuery,
+  fetchGoogleNews,
+  fetchOpenMeteoWeather,
+  searchPublicApis,
+} from './web-search.js';
 
 export function formatPendingList(items) {
   if (items.length === 0) {
@@ -88,6 +94,10 @@ function describeToolStep(toolName, args = {}) {
   if (toolName === 'forget_fact') {
     return 'actualizando memoria';
   }
+  if (toolName === 'web_search') {
+    const q = String(args.query || '').slice(0, 60);
+    return q ? `buscando en internet: "${q}"` : 'buscando en internet';
+  }
   return `ejecutando \`${toolName}\``;
 }
 
@@ -101,6 +111,12 @@ export class PersonalAssistantCore {
     memory = new LongTermMemory(config.memoryPath),
     agent = null,
     executor = executeApprovedCommand,
+    webSearch = {
+      classifyZeroGeminiQuery,
+      fetchOpenMeteoWeather,
+      fetchGoogleNews,
+      searchPublicApis,
+    },
     turnTimeoutMs = config.turnTimeoutMs,
   } = {}) {
     this.approvalStore = approvalStore;
@@ -108,6 +124,7 @@ export class PersonalAssistantCore {
     this.memory = memory;
     this.agent = agent || new AssistantAgent(this.approvalStore, this.registry, this.memory);
     this.executor = executor;
+    this.webSearch = webSearch;
     this.turnTimeoutMs = turnTimeoutMs;
     this.queue = Promise.resolve();
     this.notifier = null;
@@ -251,6 +268,7 @@ export class PersonalAssistantCore {
           '• `/agentes` — lista los agentes especialistas activos',
           '• `@<agente> <mensaje>` — dirige un mensaje a un agente concreto (ej. `@sysadmin ...`)',
           '• `/memoria` | `/recordar <hecho>` | `/olvidar <texto>` — memoria a largo plazo',
+          '• `/tiempo <ciudad>` | `/noticias [tema]` | `/buscar <texto>` — consultas directas sin gastar cuota Gemini',
           '• `/estado` — estado del asistente, WhatsApp y entorno',
           '• `/limpiar` — reinicia el historial reciente (conserva la memoria a largo plazo)',
           '• `/ayuda` — muestra este mensaje',
@@ -295,6 +313,68 @@ export class PersonalAssistantCore {
           ? `🗑️ Eliminados ${res.removed} elemento(s) de la memoria a largo plazo.`
           : 'No encontré ningún hecho en memoria que coincida con ese texto.'
       );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (lower.startsWith('/tiempo ') || lower.startsWith('/clima ')) {
+      const city = trimmed.replace(/^\/(?:tiempo|clima)\s+/i, '').trim();
+      if (!city) {
+        await emit('Indica una ciudad: `/tiempo Barcelona`');
+        return { messages: emitted, reply: emitted.join('\n\n') };
+      }
+      try {
+        const wx = await this.webSearch.fetchOpenMeteoWeather(city);
+        writeAuditLog('fastpath_weather', { source, ok: Boolean(wx), geminiCalls: 0 });
+        const reply = wx
+          ? wx.answer
+          : `No encontré datos meteorológicos para "${city}". Prueba con otra ciudad.`;
+        this.agent.appendToHistory?.('user', `[Canal: ${source}] ${trimmed}`);
+        this.agent.appendToHistory?.('model', reply);
+        await emit(reply);
+      } catch (err) {
+        writeAuditLog('fastpath_weather_error', { source, error: err?.message || String(err), geminiCalls: 0 });
+        await emit(`No pude consultar el tiempo en este momento: ${redactSecrets(err?.message || 'Error de red')}`);
+      }
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (lower === '/noticias' || lower.startsWith('/noticias ')) {
+      const topic = trimmed.replace(/^\/noticias\s*/i, '').trim() || 'España';
+      try {
+        const news = await this.webSearch.fetchGoogleNews(topic);
+        writeAuditLog('fastpath_news', { source, ok: Boolean(news), geminiCalls: 0 });
+        const reply = news
+          ? news.answer
+          : `No encontré noticias recientes sobre "${topic}".`;
+        this.agent.appendToHistory?.('user', `[Canal: ${source}] ${trimmed}`);
+        this.agent.appendToHistory?.('model', reply);
+        await emit(reply);
+      } catch (err) {
+        writeAuditLog('fastpath_news_error', { source, error: err?.message || String(err), geminiCalls: 0 });
+        await emit(`No pude consultar noticias en este momento: ${redactSecrets(err?.message || 'Error de red')}`);
+      }
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (lower.startsWith('/buscar ')) {
+      const q = trimmed.slice('/buscar '.length).trim();
+      if (!q) {
+        await emit('Indica qué quieres buscar: `/buscar <consulta>`');
+        return { messages: emitted, reply: emitted.join('\n\n') };
+      }
+      try {
+        const res = await this.webSearch.searchPublicApis(q);
+        writeAuditLog('fastpath_search', { source, ok: Boolean(res), geminiCalls: 0 });
+        const reply = res
+          ? res.answer
+          : `No encontré resultados públicos para "${q}".`;
+        this.agent.appendToHistory?.('user', `[Canal: ${source}] ${trimmed}`);
+        this.agent.appendToHistory?.('model', reply);
+        await emit(reply);
+      } catch (err) {
+        writeAuditLog('fastpath_search_error', { source, error: err?.message || String(err), geminiCalls: 0 });
+        await emit(`No pude realizar la búsqueda en este momento: ${redactSecrets(err?.message || 'Error de red')}`);
+      }
       return { messages: emitted, reply: emitted.join('\n\n') };
     }
 
@@ -444,6 +524,46 @@ export class PersonalAssistantCore {
     } else if (!this.registry.get(targetAgentId)) {
       await emit(`No existe el agente \`@${targetAgentId}\`.\n\n${formatAgentsList(this.registry.list())}`);
       return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    // Zero-Gemini fast-path for pure weather/news queries (saves Gemini API quota for agentic turns)
+    if (!targetAgentId && this.webSearch?.classifyZeroGeminiQuery) {
+      const direct = this.webSearch.classifyZeroGeminiQuery(promptText);
+      if (direct?.kind === 'weather') {
+        try {
+          const wx = await this.webSearch.fetchOpenMeteoWeather(direct.location);
+          if (wx) {
+            writeAuditLog('fastpath_weather', { source, ok: true, geminiCalls: 0 });
+            this.agent.appendToHistory?.('user', `[Canal: ${source}] ${promptText}`);
+            this.agent.appendToHistory?.('model', wx.answer);
+            await emit(wx.answer);
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+        } catch (err) {
+          writeAuditLog('fastpath_weather_error', {
+            source,
+            error: err?.message || String(err),
+            geminiCalls: 0,
+          });
+        }
+      } else if (direct?.kind === 'news') {
+        try {
+          const news = await this.webSearch.fetchGoogleNews(direct.topic);
+          if (news) {
+            writeAuditLog('fastpath_news', { source, ok: true, geminiCalls: 0 });
+            this.agent.appendToHistory?.('user', `[Canal: ${source}] ${promptText}`);
+            this.agent.appendToHistory?.('model', news.answer);
+            await emit(news.answer);
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+        } catch (err) {
+          writeAuditLog('fastpath_news_error', {
+            source,
+            error: err?.message || String(err),
+            geminiCalls: 0,
+          });
+        }
+      }
     }
 
     // Normal conversation with Gemini (tracked as active task with throttled progress updates)

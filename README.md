@@ -4,43 +4,39 @@ Asistente personal privado y modular impulsado por **Google Gemini** que corre d
 
 ---
 
-## 1. Cómo funciona el repositorio (arquitectura general)
+## 1. Cómo funciona el repositorio (arquitectura y gráfico de agentes activos)
 
-Todo el sistema corre en un **único daemon Node.js (ESM)** (`src/index.js`) que unifica dos canales sobre el mismo núcleo (`PersonalAssistantCore`), compartiendo en vivo historial, memoria a largo plazo, cola serializada, aprobaciones pendientes y auditoría:
+Todo el sistema corre en un **único daemon Node.js (ESM)** (`src/index.js`) gestionado por `systemd --user` (`asistente.service`) que unifica WhatsApp y CLI/`agy` sobre el mismo núcleo (`PersonalAssistantCore`), optimizando la cuota de Gemini para que **solo las llamadas agénticas consuman API de Gemini**:
 
-```text
-WhatsApp (chat privado "Tú") ──┐  (texto, notas de voz, reacciones 👀/✅/❌)
-                               │
-                               ▼
-                      src/index.js (Daemon systemd --user: asistente.service)
-                               │
-Terminal / agy CLI ────────────┤  (IPC Unix socket: data/asistente.sock, chmod 600)
- (`asistente ...`)             ▼
-                      src/core.js (PersonalAssistantCore)
-                       ├── Cola serializada con timeout por turno (TURN_TIMEOUT_MS)
-                       ├── Comandos rápidos (/ayuda, /estado, /agentes, /memoria, /tareas...)
-                       ├── Aprobaciones pendientes con código de 4 chars + TTL (ApprovalStore)
-                       └── Enrutado en lenguaje natural o directo (@sysadmin ...)
-                               │
-                               ▼
-                      src/agent.js (AssistantAgent + @google/genai)
-                       ├── Prompt compilado dinámicamente: prompts/SOUL.md + contexto real + data/MEMORY.md
-                       ├── Bucle de function-calling (hasta 10 rondas + resumen garantizado)
-                       ├── Herramientas de memoria: remember_fact / forget_fact
-                       └── Transcripción nativa de notas de voz (audio/ogg → texto)
-                               │
-                               ▼
-                      src/agents/index.js (AgentRegistry)
-                       └── @sysadmin (src/agents/sysadmin.js)
-                            ├── run_readonly_command  (automático sin sudo, lista blanca estricta)
-                            ├── lock_screen           (bloqueo inmediato de pantalla)
-                            └── propose_admin_command (genera código de confirmación; nunca ejecuta solo)
-                               │
-                               ▼
-                      src/security.js + src/executor.js
-                       ├── Validación solo lectura + bloqueo de rutas/entorno sensibles
-                       ├── sudo -S -k por stdin tras aprobación escrita explícita
-                       └── Redacción de secretos + auditoría JSONL en data/audit.log
+```mermaid
+flowchart TD
+    WA["WhatsApp privado 'Tu'<br/>Texto + Notas de voz"] --> DAEMON["Daemon Node.js<br/>asistente.service (systemd --user)"]
+    CLI["Terminal / agy CLI<br/>asistente (Unix socket 0600)"] --> DAEMON
+
+    DAEMON --> CORE["PersonalAssistantCore (src/core.js)<br/>Cola FIFO serializada + Tareas + Aprobaciones"]
+
+    CORE -->|"0 llamadas Gemini"| FAST["Ruta Directa 0-Gemini"]
+    FAST --> CMD["Comandos rapidos<br/>/estado, /agentes, /memoria, /tareas"]
+    FAST --> WEB0["Clima, Noticias y Busqueda<br/>Open-Meteo, Google News RSS, Wikipedia, DDG"]
+    FAST --> APR["Confirmacion escrita<br/>aprobar ID / rechazar ID"]
+
+    CORE -->|"Turnos agenticos o @sysadmin"| ORCH["AssistantAgent (src/agent.js)<br/>Orquestador Principal + Gemini"]
+
+    ORCH --> BASE["Herramientas Base del Orquestador"]
+    BASE --> MEM["remember_fact / forget_fact<br/>data/MEMORY.md"]
+    BASE --> WTOOL["web_search (0-Gemini por defecto)<br/>src/web-search.js"]
+
+    ORCH --> REG["AgentRegistry (src/agents/index.js)"]
+    REG --> SYS["Agente Especialista Activo:<br/>@sysadmin (src/agents/sysadmin.js)"]
+
+    SYS --> RO["run_readonly_command<br/>Whitelist estricta sin sudo"]
+    SYS --> LOCK["lock_screen<br/>Bloqueo inmediato Cinnamon/loginctl"]
+    SYS --> PROP["propose_admin_command<br/>Codigo 4 hex + TTL en ApprovalStore"]
+
+    APR --> EXEC["executor.js + security.js<br/>bash / detached / sudo -S -k por stdin"]
+    RO --> EXEC
+    PROP -.->|"Solo tras confirmacion escrita"| APR
+    EXEC --> AUDIT["redactSecrets + Bloqueo /molins y env<br/>data/audit.log (0600)"]
 ```
 
 ### Mapa de módulos principales
@@ -48,18 +44,24 @@ Terminal / agy CLI ────────────┤  (IPC Unix socket: da
 | Ruta | Función |
 | --- | --- |
 | `src/index.js` | Punto de entrada del daemon: arranca `PersonalAssistantCore`, levanta el socket IPC local y gestiona la sesión de WhatsApp con Baileys 7.1.0. |
-| `src/core.js` | Núcleo compartido independiente del canal: cola serializada, seguimiento de tareas activas (`/tareas`), avisos proactivos (`notifyWhatsApp`), comandos rápidos, enrutado `@agente` y aprobaciones. |
-| `src/agent.js` | Integración con `@google/genai`, compilación del prompt (`prompts/SOUL.md` + tiempo real + `data/MEMORY.md`), historial (`data/history.json`), bucle de herramientas y transcripción de audio. |
+| `src/core.js` | Núcleo compartido independiente del canal: cola serializada, ruta rápida **0-Gemini** (comandos, clima, noticias, búsqueda), seguimiento de tareas activas (`/tareas`), avisos proactivos (`notifyWhatsApp`), enrutado `@agente` y aprobaciones. |
+| `src/agent.js` | `AssistantAgent`: integración con `@google/genai`, compilación del prompt (`prompts/SOUL.md` + tiempo real + `data/MEMORY.md`), historial (`data/history.json`), herramientas base (`remember_fact`, `forget_fact`, `web_search`), bucle de herramientas y transcripción de audio. |
+| `src/web-search.js` | Motor de consultas externas sin cuota Gemini: clasificación 0-Gemini (`classifyZeroGeminiQuery`), clima en tiempo real (`Open-Meteo`), noticias (`Google News RSS`) y búsqueda pública (`Wikipedia ES` + `DuckDuckGo Instant Answer`). |
 | `src/agents/index.js` | `AgentRegistry`: registra agentes especialistas, impide colisiones de herramientas y despacha cada `functionCall` al agente propietario. |
 | `src/agents/sysadmin.js` | Agente especialista `@sysadmin` para inspección y administración Linux segura. |
-| `src/security.js` | Lista blanca de comandos de solo lectura, validadores por subcomando, bloqueo de rutas/entorno prohibidos, `ApprovalStore` (códigos hex de 4 caracteres con TTL), `redactSecrets` y `writeAuditLog`. |
-| `src/executor.js` | Ejecución aislada de comandos de solo lectura, comandos aprobados (`bash` o `sudo -S -k` con contraseña solo por `stdin`) y apps gráficas en segundo plano (`detached: true`). |
+| `src/security.js` | Lista blanca de comandos de solo lectura, validadores por subcomando, bloqueo de `/home/jgonzalezr/molins` y entorno del usuario, `ApprovalStore` (códigos hex de 4 caracteres con TTL), `redactSecrets` y `writeAuditLog`. |
+| `src/executor.js` | Ejecución aislada de comandos de solo lectura, comandos aprobados (`bash` con variables GitHub autorizadas, `sudo -S -k` con `LOGIN_ASISTENTE` solo por `stdin`) y apps gráficas en segundo plano (`detached: true`). |
 | `src/memory.js` | Carga de `prompts/SOUL.md` y gestión de memoria a largo plazo persistente en `data/MEMORY.md` (`0600`). |
 | `src/ipc-server.js` | Servidor HTTP+JSON sobre socket Unix (`data/asistente.sock`, `chmod 600`) con `GET /health`, `GET /agents`, `GET /pending`, `GET /tasks`, `POST /message` y `POST /notify`. |
 | `src/whatsapp-format.js` | Conversión segura de Markdown a formato nativo de WhatsApp y lógica de bypass de debounce. |
 | `src/cli.js` | Cliente CLI global (`asistente`, instalado en `~/.local/bin/asistente`) para terminal, REPL interactivo y uso desde `agy`. |
 | `prompts/SOUL.md` | Identidad, estilo de respuesta, veracidad de herramientas y reglas estrictas de seguridad/privacidad del asistente. |
 | `asistente.service` | Unidad `systemd --user` que mantiene el asistente corriendo en segundo plano en el equipo. |
+
+### Optimización de cuota Gemini (0-Gemini Fast-Path)
+- **0 llamadas a Gemini:** comandos rápidos (`/estado`, `/agentes`, `/memoria`, `/tareas`, `/pendientes`), aprobaciones (`aprobar`/`rechazar`), clima (`/tiempo <ciudad>` o lenguaje natural como *"qué tiempo hace hoy en Barcelona"*), noticias (`/noticias [tema]` o *"noticias recientes sobre Linux"*) y búsqueda directa (`/buscar <consulta>`).
+- **Consumo reservado solo a turnos agénticos:** consultas a `@sysadmin`, razonamiento/conversación compuesta, extracción de memoria y transcripción nativa de notas de voz.
+- Incluso cuando Gemini invoca la herramienta base `web_search` en una petición compuesta, esta usa APIs públicas gratuitas (`0` llamadas extra a Gemini salvo que actives `GEMINI_WEB_GROUNDING=true`).
 
 ---
 
@@ -148,6 +150,9 @@ La comunicación se realiza a través de **Baileys 7.1.0** conectado como dispos
 | `/memoria` | Muestra los hechos guardados en `data/MEMORY.md`. |
 | `/recordar <hecho>` | Añade un hecho persistente a la memoria a largo plazo. |
 | `/olvidar <texto>` | Elimina hechos coincidentes de la memoria a largo plazo. |
+| `/tiempo <ciudad>` | Consulta el tiempo actual y previsión de 3 días (Open-Meteo, **0 cuota Gemini**). |
+| `/noticias [tema]` | Muestra titulares recientes (Google News RSS, **0 cuota Gemini**). |
+| `/buscar <texto>` | Búsqueda pública rápida (DDG + Noticias + Wikipedia, **0 cuota Gemini**). |
 | `/limpiar` | Reinicia el historial reciente (`data/history.json`) y limpia pendientes, conservando `data/MEMORY.md`. |
 
 ---

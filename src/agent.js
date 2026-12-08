@@ -5,9 +5,14 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { createDefaultRegistry } from './agents/index.js';
 import { config, getAuthorizedEnvStatus } from './config.js';
 import { LongTermMemory, loadSoulPrompt } from './memory.js';
-import { redactSecrets } from './security.js';
+import { redactSecrets, writeAuditLog } from './security.js';
+import {
+  extractWeatherLocation,
+  fetchOpenMeteoWeather,
+  searchPublicApis,
+} from './web-search.js';
 
-const MEMORY_TOOL_DECLARATIONS = [
+const BASE_TOOL_DECLARATIONS = [
   {
     name: 'remember_fact',
     description:
@@ -33,6 +38,22 @@ const MEMORY_TOOL_DECLARATIONS = [
         query: {
           type: Type.STRING,
           description: 'Palabra o frase clave del hecho a eliminar.',
+        },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'web_search',
+    description:
+      'Busca información actualizada en internet en tiempo real usando Google Search (clima/tiempo, noticias, horarios, documentación técnica, precios, eventos actuales, etc.). Solo lectura; no envía ni modifica nada externo.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            'Consulta concreta y clara a buscar en Google (incluye ciudad, fecha o contexto si es relevante).',
         },
       },
       required: ['query'],
@@ -102,6 +123,7 @@ export class AssistantAgent {
     this.memory = memory;
     this.ai = new GoogleGenAI({ apiKey: config.geminiApiKey });
     this.history = this.loadHistory();
+    this.googleSearchCooldownUntil = 0;
   }
 
   loadHistory() {
@@ -167,6 +189,132 @@ export class AssistantAgent {
     );
   }
 
+  async searchWeb(query) {
+    const cleanQuery = redactSecrets(String(query || '').trim());
+    if (!cleanQuery) {
+      return { status: 'error', error: 'La consulta de búsqueda está vacía.' };
+    }
+
+    // 1. Direct real-time weather via Open-Meteo (free, structured, zero Gemini quota cost)
+    const weatherLocation = extractWeatherLocation(cleanQuery);
+    if (weatherLocation) {
+      try {
+        const wx = await fetchOpenMeteoWeather(weatherLocation);
+        if (wx) {
+          writeAuditLog('web_search', {
+            provider: 'open-meteo',
+            queryLength: cleanQuery.length,
+            ok: true,
+            sourcesCount: wx.sources.length,
+          });
+          return { ...wx, query: cleanQuery };
+        }
+      } catch (err) {
+        writeAuditLog('web_search_weather_fallback', {
+          error: redactSecrets(err?.message || String(err)),
+        });
+      }
+    }
+
+    // 2. Optional Gemini Google Search grounding (disabled by default to save Gemini API quota)
+    let geminiError = '';
+    const useGeminiGrounding = process.env.GEMINI_WEB_GROUNDING === 'true';
+    if (useGeminiGrounding && Date.now() >= this.googleSearchCooldownUntil) {
+      try {
+        const prompt = [
+          `Fecha y hora actual: ${formatCurrentDateTime()}.`,
+          'Responde en español de forma directa, precisa y actualizada usando los resultados de búsqueda en Google.',
+          'Incluye datos concretos (cifras, temperaturas, horas o fechas si aplican) sin inventar nada.',
+          `Consulta: ${cleanQuery}`,
+        ].join('\n');
+
+        const response = await this.ai.models.generateContent({
+          model: config.geminiModel,
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          config: {
+            tools: [{ googleSearch: {} }],
+            temperature: 0.1,
+          },
+        });
+
+        const answer = redactSecrets((response.text || '').trim());
+        const groundingChunks =
+          response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+        const seenUrls = new Set();
+        const sources = [];
+        for (const chunk of groundingChunks) {
+          const uri = chunk?.web?.uri;
+          const title = chunk?.web?.title;
+          if (uri && !seenUrls.has(uri)) {
+            seenUrls.add(uri);
+            sources.push({
+              title: redactSecrets(String(title || uri)),
+              uri: redactSecrets(String(uri)),
+            });
+            if (sources.length >= 5) break;
+          }
+        }
+
+        if (answer) {
+          writeAuditLog('web_search', {
+            provider: 'google-search',
+            queryLength: cleanQuery.length,
+            ok: true,
+            sourcesCount: sources.length,
+          });
+          return {
+            status: 'ok',
+            provider: 'google-search',
+            query: cleanQuery,
+            answer,
+            sources,
+          };
+        }
+      } catch (err) {
+        geminiError = redactSecrets(err?.message || String(err));
+        if (/429|RESOURCE_EXHAUSTED|quota/i.test(geminiError)) {
+          this.googleSearchCooldownUntil = Date.now() + 30 * 60 * 1000;
+        }
+        writeAuditLog('web_search_grounding_fallback', {
+          queryLength: cleanQuery.length,
+          error: geminiError,
+        });
+      }
+    }
+
+    // 3. Fallback to official public APIs (Google News RSS + Wikipedia ES + DuckDuckGo Instant Answer)
+    try {
+      const publicRes = await searchPublicApis(cleanQuery);
+      if (publicRes) {
+        writeAuditLog('web_search', {
+          provider: 'public-apis',
+          queryLength: cleanQuery.length,
+          ok: true,
+          sourcesCount: publicRes.sources.length,
+        });
+        return publicRes;
+      }
+    } catch (err) {
+      const fallbackErr = redactSecrets(err?.message || String(err));
+      writeAuditLog('web_search_error', { queryLength: cleanQuery.length, error: fallbackErr });
+      return {
+        status: 'error',
+        query: cleanQuery,
+        error: `Error al buscar en internet: ${fallbackErr}`,
+      };
+    }
+
+    writeAuditLog('web_search_error', {
+      queryLength: cleanQuery.length,
+      error: geminiError || 'sin resultados',
+    });
+    return {
+      status: 'error',
+      query: cleanQuery,
+      error: 'No se encontraron resultados públicos para esa consulta.',
+    };
+  }
+
   async handleToolCall(call) {
     const name = call.name;
     const args = call.args || {};
@@ -179,6 +327,10 @@ export class AssistantAgent {
     if (name === 'forget_fact') {
       const res = this.memory.removeFact(args.query);
       return { status: 'ok', ...res };
+    }
+
+    if (name === 'web_search') {
+      return this.searchWeb(args.query);
     }
 
     return this.registry.dispatchToolCall(call, {
@@ -244,7 +396,7 @@ export class AssistantAgent {
 
     const agentTools = this.registry.getToolDeclarations(agentId);
     const mergedDecls = [
-      ...MEMORY_TOOL_DECLARATIONS,
+      ...BASE_TOOL_DECLARATIONS,
       ...(agentTools[0]?.functionDeclarations || []),
     ];
     const tools = mergedDecls.length > 0 ? [{ functionDeclarations: mergedDecls }] : [];
