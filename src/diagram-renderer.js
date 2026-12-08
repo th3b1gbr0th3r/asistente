@@ -132,8 +132,8 @@ export function buildArchitectureSvg({
 
   if (subtitle) {
     svgParts.push(
-      `  <text x="${marginX + 20}" y="92" fill="#94a3b8" font-family="DejaVu Sans, Arial, sans-serif" font-size="16">${escapeXml(
-        wrapText(subtitle, 96, 1)[0] || ''
+      `  <text x="${marginX + 20}" y="92" fill="#94a3b8" font-family="DejaVu Sans, Arial, sans-serif" font-size="15.5">${escapeXml(
+        wrapText(subtitle, 108, 1)[0] || ''
       )}</text>`
     );
   }
@@ -215,13 +215,15 @@ export function buildArchitectureSvg({
       }
     });
 
-    // Connector arrow to next layer
+    // Connector arrow to next layer (explicit polygon arrowhead for full ImageMagick compatibility)
     if (idx < layerCount - 1) {
       const arrowX = nodesAreaX + Math.floor(nodesAreaW / 2);
       const y1 = y + layerH + 2;
-      const y2 = y + layerH + gapY - 4;
+      const y2 = y + layerH + gapY - 9;
+      const tipY = y + layerH + gapY - 2;
       svgParts.push(
-        `  <line x1="${arrowX}" y1="${y1}" x2="${arrowX}" y2="${y2}" stroke="#64748b" stroke-width="2.2" marker-end="url(#arrow)"/>`
+        `  <line x1="${arrowX}" y1="${y1}" x2="${arrowX}" y2="${y2}" stroke="#64748b" stroke-width="2.4"/>`,
+        `  <polygon points="${arrowX - 6},${y2} ${arrowX + 6},${y2} ${arrowX},${tipY}" fill="#64748b"/>`
       );
     }
   });

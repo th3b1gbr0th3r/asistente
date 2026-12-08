@@ -3,6 +3,7 @@ node_modules/
 
 # Runtime data, WhatsApp sessions, memory, history, sockets & audit logs
 data/
+tmp/
 *.sock
 
 # Environment & secrets
