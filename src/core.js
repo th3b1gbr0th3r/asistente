@@ -1,0 +1,495 @@
+import { AssistantAgent } from './agent.js';
+import { createDefaultRegistry } from './agents/index.js';
+import { config, getAuthorizedEnvStatus } from './config.js';
+import { executeApprovedCommand } from './executor.js';
+import { LongTermMemory } from './memory.js';
+import { ApprovalStore, redactSecrets, writeAuditLog } from './security.js';
+
+export function formatPendingList(items) {
+  if (items.length === 0) {
+    return 'No hay comandos pendientes de aprobación.';
+  }
+  const lines = items.map((item) => {
+    const secsLeft = Math.max(0, Math.round((item.expiresAt - Date.now()) / 1000));
+    const prefix = item.useSudo ? 'sudo ' : '';
+    return [
+      `• *ID:* \`${item.id}\` (${item.riskLevel}, expira en ${secsLeft}s)`,
+      `  *Cmd:* \`${prefix}${item.command}\``,
+      item.reason ? `  *Motivo:* ${item.reason}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+  return `*Comandos pendientes:*\n\n${lines.join('\n\n')}\n\nResponde \`aprobar <ID>\` o \`rechazar <ID>\`.`;
+}
+
+export function formatAgentsList(agents) {
+  if (agents.length === 0) {
+    return 'No hay agentes especialistas registrados.';
+  }
+  const lines = agents.map(
+    (a) =>
+      `• *@${a.id}* — *${a.name}*\n  ${a.description}\n  _Herramientas:_ ${a.tools.map((t) => `\`${t}\``).join(', ') || 'ninguna'}`
+  );
+  return `*Agentes disponibles (${agents.length}):*\n\n${lines.join('\n\n')}\n\nPuedes hablar en lenguaje natural o dirigirte a uno con \`@<agente> <mensaje>\`.`;
+}
+
+export function parseApprovalCommand(text) {
+  const cleaned = String(text || '')
+    .trim()
+    .replace(/^[¡¿]+|[.!?]+$/g, '')
+    .trim();
+  const approveMatch = cleaned.match(/^(?:aprobar|si|sí|ok|confirmar|ejecutar)(?:\s+([a-f0-9]{4}))?$/i);
+  if (approveMatch) {
+    return { action: 'approve', id: approveMatch[1]?.toUpperCase() || null };
+  }
+  const rejectMatch = cleaned.match(/^(?:rechazar|no|cancelar|denegar)(?:\s+([a-f0-9]{4}))?$/i);
+  if (rejectMatch) {
+    return { action: 'reject', id: rejectMatch[1]?.toUpperCase() || null };
+  }
+  return null;
+}
+
+export function parseAgentMention(text, registry) {
+  const match = text.trim().match(/^@([a-z0-9_-]+)(?:\s+([\s\S]+))?$/i);
+  if (!match) return { agentId: null, message: text.trim() };
+  const candidate = match[1].toLowerCase();
+  if (!registry.get(candidate)) {
+    return { agentId: null, unknownAgent: candidate, message: (match[2] || '').trim() };
+  }
+  return { agentId: candidate, message: (match[2] || '').trim() };
+}
+
+export function formatActiveTasks(tasks) {
+  if (tasks.length === 0) {
+    return 'No hay tareas activas ejecutándose en este momento.';
+  }
+  const lines = tasks.map((t) => {
+    const secs = Math.max(0, Math.round((Date.now() - t.startedAt) / 1000));
+    return `• *[${t.source}]* ${t.summary} — _${t.currentStep}_ (${secs}s)`;
+  });
+  return `*Tareas activas (${tasks.length}):*\n\n${lines.join('\n')}`;
+}
+
+function describeToolStep(toolName, args = {}) {
+  if (toolName === 'run_readonly_command') {
+    const cmd = String(args.command || '').slice(0, 60);
+    return `consultando \`${cmd}\``;
+  }
+  if (toolName === 'propose_admin_command') {
+    return 'preparando propuesta de comando';
+  }
+  if (toolName === 'lock_screen') {
+    return 'bloqueando pantalla';
+  }
+  if (toolName === 'remember_fact') {
+    return 'guardando en memoria';
+  }
+  if (toolName === 'forget_fact') {
+    return 'actualizando memoria';
+  }
+  return `ejecutando \`${toolName}\``;
+}
+
+/**
+ * Shared personal assistant core used by both WhatsApp and local CLI / agy IPC channels.
+ */
+export class PersonalAssistantCore {
+  constructor({
+    approvalStore = new ApprovalStore(config.approvalTtlSeconds),
+    registry = createDefaultRegistry(),
+    memory = new LongTermMemory(config.memoryPath),
+    agent = null,
+    executor = executeApprovedCommand,
+    turnTimeoutMs = config.turnTimeoutMs,
+  } = {}) {
+    this.approvalStore = approvalStore;
+    this.registry = registry;
+    this.memory = memory;
+    this.agent = agent || new AssistantAgent(this.approvalStore, this.registry, this.memory);
+    this.executor = executor;
+    this.turnTimeoutMs = turnTimeoutMs;
+    this.queue = Promise.resolve();
+    this.notifier = null;
+    this.activeTasks = new Map();
+    this.taskSeq = 0;
+    this.whatsappState = {
+      connected: false,
+      user: null,
+    };
+  }
+
+  setNotifier(fn) {
+    this.notifier = typeof fn === 'function' ? fn : null;
+  }
+
+  async notifyWhatsApp(text) {
+    const clean = redactSecrets(String(text || '').trim());
+    if (!clean) return { ok: false, error: 'Mensaje de notificación vacío.' };
+    if (!this.notifier || !this.whatsappState.connected) {
+      return { ok: false, error: 'WhatsApp no está conectado en este momento.' };
+    }
+    await this.notifier(clean);
+    writeAuditLog('whatsapp_notify', { length: clean.length });
+    return { ok: true };
+  }
+
+  listActiveTasks() {
+    return Array.from(this.activeTasks.values()).map((t) => ({ ...t }));
+  }
+
+  setWhatsAppStatus({ connected, user = null }) {
+    this.whatsappState = {
+      connected: Boolean(connected),
+      user: user || this.whatsappState.user,
+    };
+  }
+
+  getStatus() {
+    return {
+      ok: true,
+      model: config.geminiModel,
+      uptimeSeconds: Math.floor(process.uptime()),
+      rootPasswordConfigured: Boolean(config.rootPassword),
+      authorizedEnvVars: getAuthorizedEnvStatus(),
+      whatsappConnected: this.whatsappState.connected,
+      whatsappUser: this.whatsappState.user,
+      pendingCount: this.approvalStore.list().length,
+      activeTasksCount: this.activeTasks.size,
+      historyCount: this.agent.history.length,
+      maxHistoryMessages: config.maxHistoryMessages,
+      memoryFactsCount: this.memory.listFacts().length,
+      agents: this.registry.list(),
+      socketPath: config.socketPath,
+    };
+  }
+
+  /**
+   * Serializes incoming tasks across WhatsApp and CLI/agy with a per-turn safety timeout
+   * so no stalled network call can ever freeze subsequent messages.
+   */
+  enqueue(fn) {
+    const runWithTimeout = () => {
+      if (!this.turnTimeoutMs || this.turnTimeoutMs <= 0) {
+        return fn();
+      }
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Tiempo máximo por turno agotado (${Math.round(this.turnTimeoutMs / 1000)}s).`));
+        }, this.turnTimeoutMs);
+        timer.unref();
+
+        Promise.resolve()
+          .then(fn)
+          .then(
+            (val) => {
+              clearTimeout(timer);
+              resolve(val);
+            },
+            (err) => {
+              clearTimeout(timer);
+              reject(err);
+            }
+          );
+      });
+    };
+
+    const next = this.queue.then(runWithTimeout);
+    this.queue = next.catch(() => {});
+    return next;
+  }
+
+  async handleText(text, { source = 'whatsapp', fromVoice = false, agentId = null, onProgress = null } = {}) {
+    const trimmed = String(text || '').trim();
+    if (!trimmed) return { messages: [], reply: '' };
+
+    const emitted = [];
+    const emit = async (msg) => {
+      const safe = redactSecrets(msg);
+      emitted.push(safe);
+      if (onProgress) {
+        await onProgress(safe);
+      }
+    };
+
+    const lower = trimmed.toLowerCase();
+    const voiceCmd = fromVoice
+      ? lower.replace(/^[¡¿]+|[.!?]+$/g, '').replace(/^barra\s+/, '/').trim()
+      : lower;
+    const cmdKey =
+      fromVoice &&
+      [
+        'ayuda',
+        'help',
+        'agentes',
+        'agents',
+        'pendientes',
+        'tareas',
+        'tasks',
+        'estado',
+        'status',
+        'limpiar',
+        'reset',
+        'memoria',
+        'memory',
+      ].includes(voiceCmd)
+        ? `/${voiceCmd}`
+        : voiceCmd;
+
+    if (cmdKey === '/ayuda' || cmdKey === '/help') {
+      await emit(
+        [
+          '*Asistente Personal Linux (Gemini)*',
+          '',
+          'Puedes escribirme por *WhatsApp* (texto o *notas de voz*) o desde la terminal / *agy CLI* (`asistente "..."`).',
+          '',
+          '*Comandos rápidos:*',
+          '• `aprobar <ID>` o `si` — ejecuta un comando pendiente (por texto)',
+          '• `rechazar <ID>` o `no` — cancela un comando pendiente',
+          '• `/pendientes` — lista comandos esperando confirmación',
+          '• `/tareas` — muestra las tareas activas en curso',
+          '• `/agentes` — lista los agentes especialistas activos',
+          '• `@<agente> <mensaje>` — dirige un mensaje a un agente concreto (ej. `@sysadmin ...`)',
+          '• `/memoria` | `/recordar <hecho>` | `/olvidar <texto>` — memoria a largo plazo',
+          '• `/estado` — estado del asistente, WhatsApp y entorno',
+          '• `/limpiar` — reinicia el historial reciente (conserva la memoria a largo plazo)',
+          '• `/ayuda` — muestra este mensaje',
+        ].join('\n')
+      );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/tareas' || cmdKey === '/tasks') {
+      await emit(formatActiveTasks(this.listActiveTasks()));
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/memoria' || cmdKey === '/memory') {
+      const facts = this.memory.listFacts();
+      const body =
+        facts.length === 0
+          ? 'No hay hechos guardados en la memoria a largo plazo.\nUsa `/recordar <hecho>` o pídeme que recuerde algo.'
+          : `*Memoria a largo plazo (${facts.length}):*\n\n${facts.map((f) => `• ${f}`).join('\n')}\n\nUsa \`/recordar <hecho>\` o \`/olvidar <texto>\` para gestionarla.`;
+      await emit(body);
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (lower.startsWith('/recordar ')) {
+      const fact = trimmed.slice('/recordar '.length).trim();
+      const res = this.memory.addFact(fact);
+      await emit(
+        res.added
+          ? `🧠 Guardado en memoria a largo plazo: _${res.fact}_`
+          : res.duplicate
+            ? `Ya tenía guardado ese hecho: _${res.fact}_`
+            : 'Indica el hecho que quieres recordar: `/recordar <texto>`.'
+      );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (lower.startsWith('/olvidar ')) {
+      const query = trimmed.slice('/olvidar '.length).trim();
+      const res = this.memory.removeFact(query);
+      await emit(
+        res.removed > 0
+          ? `🗑️ Eliminados ${res.removed} elemento(s) de la memoria a largo plazo.`
+          : 'No encontré ningún hecho en memoria que coincida con ese texto.'
+      );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/agentes' || cmdKey === '/agents') {
+      await emit(formatAgentsList(this.registry.list()));
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/pendientes') {
+      await emit(formatPendingList(this.approvalStore.list()));
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/limpiar' || cmdKey === '/reset') {
+      this.agent.clearHistory();
+      const cleared = this.approvalStore.clear();
+      await emit(
+        `Memoria de conversación reiniciada.${cleared > 0 ? ` Se cancelaron ${cleared} aprobaciones pendientes.` : ''}`
+      );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    if (cmdKey === '/estado' || cmdKey === '/status') {
+      const st = this.getStatus();
+      const uptimeMin = Math.floor(st.uptimeSeconds / 60);
+      const envMap = Object.fromEntries((st.authorizedEnvVars || []).map((v) => [v.name, v.configured]));
+      const githubVars = ['ASISTENTE_GITHUB_USER', 'ASISTENTE_GITHUB_REPO', 'ASISTENTE_GITHUB_PAT'];
+      const githubConfiguredCount = githubVars.filter((k) => envMap[k]).length;
+      const githubLabel =
+        githubConfiguredCount === githubVars.length
+          ? 'configuradas ✅'
+          : githubConfiguredCount > 0
+            ? `parcial (${githubConfiguredCount}/${githubVars.length}) ⚠️`
+            : 'NO definidas ⚠️';
+      await emit(
+        [
+          '*Estado del asistente*',
+          `• Modelo Gemini: \`${st.model}\``,
+          `• WhatsApp: ${st.whatsappConnected ? `conectado ✅ (${st.whatsappUser || 'activo'})` : 'desconectado ⚠️'}`,
+          `• Tiempo activo: ${uptimeMin} min`,
+          `• Contraseña root (\`LOGIN_ASISTENTE\`): ${st.rootPasswordConfigured ? 'configurada ✅' : 'NO definida ⚠️'}`,
+          `• Variables GitHub autorizadas (\`ASISTENTE_GITHUB_*\`): ${githubLabel}`,
+          `• Agentes activos: ${st.agents.map((a) => `@${a.id}`).join(', ') || 'ninguno'}`,
+          `• Comandos pendientes: ${st.pendingCount}`,
+          `• Tareas activas: ${st.activeTasksCount}`,
+          `• Historial reciente: ${st.historyCount}/${st.maxHistoryMessages}`,
+          `• Memoria a largo plazo: ${st.memoryFactsCount} hecho(s)`,
+        ].join('\n')
+      );
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    // Handle approval / rejection replies
+    const approvalIntent = parseApprovalCommand(trimmed);
+    const pendingItems = this.approvalStore.list();
+
+    if (approvalIntent) {
+      const isExplicitKeyword = /^(?:aprobar|rechazar|confirmar|ejecutar|cancelar|denegar)\b/i.test(trimmed);
+      if (pendingItems.length > 0 || isExplicitKeyword) {
+        if (approvalIntent.action === 'reject') {
+          if (!approvalIntent.id && pendingItems.length > 1) {
+            await emit(
+              `Hay varios comandos pendientes. Indica el ID: \`rechazar <ID>\`.\n\n${formatPendingList(pendingItems)}`
+            );
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+          const rejected = this.approvalStore.reject(approvalIntent.id);
+          if (!rejected) {
+            await emit('No encontré ningún comando pendiente con ese código (puede haber expirado).');
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+          await emit(
+            `Cancelado el comando \`${rejected.id}\`: \`${rejected.useSudo ? 'sudo ' : ''}${rejected.command}\``
+          );
+          return { messages: emitted, reply: emitted.join('\n\n') };
+        }
+
+        if (approvalIntent.action === 'approve') {
+          if (fromVoice) {
+            await emit(
+              'Por seguridad, la aprobación de comandos con permisos debe confirmarse escribiendo `aprobar <ID>` o `si` por texto.'
+            );
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+          if (!approvalIntent.id && pendingItems.length > 1) {
+            await emit(
+              `Hay varios comandos pendientes. Indica el ID exacto: \`aprobar <ID>\`.\n\n${formatPendingList(pendingItems)}`
+            );
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+          const record = this.approvalStore.take(approvalIntent.id);
+          if (!record) {
+            await emit('No encontré ningún comando pendiente con ese código (puede haber expirado).');
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+
+          const cmdLabel = `${record.useSudo ? 'sudo ' : ''}${record.command}`;
+          await emit(`Ejecutando \`${record.id}\`: \`${cmdLabel}\`...`);
+
+          const result = await this.executor(record);
+          this.agent.recordCommandExecution({
+            id: record.id,
+            command: record.command,
+            useSudo: record.useSudo,
+            result,
+          });
+
+          const statusIcon = result.ok ? '✅' : '❌';
+          const parts = [
+            `${statusIcon} *Resultado* (\`${record.id}\`, exit ${result.exitCode}${result.timedOut ? ', timeout' : ''}):`,
+          ];
+          if (result.stdout) {
+            parts.push(`\`\`\`\n${result.stdout}\n\`\`\``);
+          }
+          if (result.stderr) {
+            parts.push(`*stderr:*\n\`\`\`\n${result.stderr}\n\`\`\``);
+          }
+          if (!result.stdout && !result.stderr) {
+            parts.push('(comando ejecutado sin salida)');
+          }
+          await emit(parts.join('\n'));
+          return { messages: emitted, reply: emitted.join('\n\n') };
+        }
+      }
+    }
+
+    // Optional explicit @agent targeting
+    let targetAgentId = agentId || null;
+    let promptText = trimmed;
+    if (!targetAgentId) {
+      const parsed = parseAgentMention(trimmed, this.registry);
+      if (parsed.unknownAgent) {
+        await emit(
+          `No existe el agente \`@${parsed.unknownAgent}\`.\n\n${formatAgentsList(this.registry.list())}`
+        );
+        return { messages: emitted, reply: emitted.join('\n\n') };
+      }
+      if (parsed.agentId) {
+        if (!parsed.message) {
+          const info = this.registry.get(parsed.agentId);
+          await emit(`*@${info.id}* (${info.name}): ${info.description}\nEjemplo: \`@${info.id} revisa el espacio en disco\``);
+          return { messages: emitted, reply: emitted.join('\n\n') };
+        }
+        targetAgentId = parsed.agentId;
+        promptText = parsed.message;
+      }
+    } else if (!this.registry.get(targetAgentId)) {
+      await emit(`No existe el agente \`@${targetAgentId}\`.\n\n${formatAgentsList(this.registry.list())}`);
+      return { messages: emitted, reply: emitted.join('\n\n') };
+    }
+
+    // Normal conversation with Gemini (tracked as active task with throttled progress updates)
+    const taskId = ++this.taskSeq;
+    const taskEntry = {
+      id: taskId,
+      source,
+      summary: redactSecrets(promptText.slice(0, 80)),
+      currentStep: 'analizando petición',
+      startedAt: Date.now(),
+    };
+    this.activeTasks.set(taskId, taskEntry);
+
+    let lastProgressSentAt = 0;
+    const PROGRESS_MIN_ELAPSED_MS = 2500;
+    const PROGRESS_COOLDOWN_MS = 6000;
+
+    try {
+      const reply = await this.agent.chat(promptText, {
+        source,
+        agentId: targetAgentId,
+        onToolStep: async ({ round, toolName, args }) => {
+          const stepLabel = describeToolStep(toolName, args);
+          taskEntry.currentStep = stepLabel;
+          const now = Date.now();
+          const elapsed = now - taskEntry.startedAt;
+          if (
+            onProgress &&
+            (round >= 2 || elapsed >= PROGRESS_MIN_ELAPSED_MS) &&
+            now - lastProgressSentAt >= PROGRESS_COOLDOWN_MS
+          ) {
+            lastProgressSentAt = now;
+            await onProgress(`⚙️ *En curso (paso ${round}):* ${stepLabel}...`);
+          }
+        },
+      });
+      await emit(reply);
+      return { messages: emitted, reply };
+    } catch (err) {
+      console.error('[Gemini error]', redactSecrets(err?.message || String(err)));
+      writeAuditLog('gemini_error', { source, error: err?.message || String(err) });
+      const errMsg = `Ocurrió un error al consultar a Gemini: ${redactSecrets(err?.message || 'Error desconocido')}`;
+      await emit(errMsg);
+      return { messages: emitted, reply: errMsg, error: true };
+    } finally {
+      this.activeTasks.delete(taskId);
+    }
+  }
+}

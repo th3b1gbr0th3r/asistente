@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Runtime data, WhatsApp sessions, memory, history, sockets & audit logs
+data/
+*.sock
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*credentials*.json
+*token*.json
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+.DS_Store
+*.bak
+*.tmp
