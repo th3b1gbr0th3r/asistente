@@ -3,6 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { SECRET_ENV_VARS, config } from './config.js';
 
+const runtimeSecrets = new Set();
+
+/**
+ * Registers an in-memory secret (such as an OAuth access token loaded at runtime)
+ * so redactSecrets strips it from all outputs, history, and audit logs.
+ */
+export function registerRuntimeSecret(secret) {
+  if (typeof secret === 'string' && secret.length >= 4) {
+    runtimeSecrets.add(secret);
+  }
+}
+
 /**
  * Redacts configured secrets from any string before logging or sending to Gemini/WhatsApp.
  */
@@ -13,7 +25,9 @@ export function redactSecrets(text, extraSecrets = []) {
     config.rootPassword,
     config.geminiApiKey,
     config.githubPat,
+    config.linkedinClientSecret,
     ...SECRET_ENV_VARS.map((key) => process.env[key]),
+    ...runtimeSecrets,
     ...extraSecrets,
   ];
 
@@ -104,6 +118,9 @@ const SENSITIVE_PATH_PATTERNS = [
   /(^|\/)\.env(\.|$)/i,
   /auth_info/i,
   /creds\.json/i,
+  /linkedin_token\.json/i,
+  /gmail_token\.json/i,
+  /gmail_credentials\.json/i,
 ];
 
 // Always-safe simple read-only binaries (checked per pipeline stage)
@@ -426,7 +443,18 @@ export class ApprovalStore {
     }
   }
 
-  create({ command, useSudo = false, detached = false, reason = '', riskLevel = 'medium' }) {
+  create({
+    kind = 'command',
+    command = '',
+    useSudo = false,
+    detached = false,
+    agentId = null,
+    action = null,
+    payload = null,
+    summary = '',
+    reason = '',
+    riskLevel = 'medium',
+  }) {
     this.cleanup();
     let id;
     do {
@@ -434,19 +462,40 @@ export class ApprovalStore {
     } while (this.pending.has(id));
 
     const now = Date.now();
-    const record = {
-      id,
-      command: command.trim(),
-      useSudo: Boolean(useSudo),
-      detached: Boolean(detached),
-      reason: reason.trim(),
-      riskLevel,
-      createdAt: now,
-      expiresAt: now + this.ttlMs,
-    };
+    const record =
+      kind === 'agent_action'
+        ? {
+            id,
+            kind: 'agent_action',
+            agentId: String(agentId || '').toLowerCase(),
+            action: String(action || ''),
+            payload: payload || {},
+            summary: String(summary || '').trim(),
+            command: String(summary || `${agentId}:${action}`).trim(),
+            useSudo: false,
+            detached: false,
+            reason: String(reason || '').trim(),
+            riskLevel,
+            createdAt: now,
+            expiresAt: now + this.ttlMs,
+          }
+        : {
+            id,
+            kind: 'command',
+            command: String(command || '').trim(),
+            useSudo: Boolean(useSudo),
+            detached: Boolean(detached),
+            reason: String(reason || '').trim(),
+            riskLevel,
+            createdAt: now,
+            expiresAt: now + this.ttlMs,
+          };
     this.pending.set(id, record);
     writeAuditLog('approval_proposed', {
       id: record.id,
+      kind: record.kind,
+      agentId: record.agentId || undefined,
+      action: record.action || undefined,
       command: record.command,
       useSudo: record.useSudo,
       detached: record.detached,

@@ -20,22 +20,27 @@ flowchart TD
     FAST --> WEB0["Clima, Noticias y Busqueda<br/>Open-Meteo, Google News RSS, Wikipedia, DDG"]
     FAST --> APR["Confirmacion escrita<br/>aprobar ID / rechazar ID"]
 
-    CORE -->|"Turnos agenticos o @sysadmin"| ORCH["AssistantAgent (src/agent.js)<br/>Orquestador Principal + Gemini"]
+    CORE -->|"Turnos agenticos o @sysadmin / @linkedin"| ORCH["AssistantAgent (src/agent.js)<br/>Orquestador Principal + Gemini"]
 
     ORCH --> BASE["Herramientas Base del Orquestador"]
     BASE --> MEM["remember_fact / forget_fact<br/>data/MEMORY.md"]
     BASE --> WTOOL["web_search (0-Gemini por defecto)<br/>src/web-search.js"]
 
     ORCH --> REG["AgentRegistry (src/agents/index.js)"]
-    REG --> SYS["Agente Especialista Activo:<br/>@sysadmin (src/agents/sysadmin.js)"]
+    REG --> SYS["Agente Especialista:<br/>@sysadmin (src/agents/sysadmin.js)"]
+    REG --> LI["Agente Especialista:<br/>@linkedin (src/agents/linkedin.js)"]
 
     SYS --> RO["run_readonly_command<br/>Whitelist estricta sin sudo"]
     SYS --> LOCK["lock_screen<br/>Bloqueo inmediato Cinnamon/loginctl"]
     SYS --> PROP["propose_admin_command<br/>Codigo 4 hex + TTL en ApprovalStore"]
 
-    APR --> EXEC["executor.js + security.js<br/>bash / detached / sudo -S -k por stdin"]
+    LI --> LIDRAFT["linkedin_create_draft<br/>Anonimizacion + PNG 1200x675 + Preview WA"]
+    LI --> LIPROP["linkedin_propose_publish<br/>Codigo 4 hex + TTL en ApprovalStore"]
+
+    APR --> EXEC["executor.js + security.js + linkedin-client.js<br/>bash / detached / sudo -S -k / LinkedIn REST API"]
     RO --> EXEC
     PROP -.->|"Solo tras confirmacion escrita"| APR
+    LIPROP -.->|"Solo tras confirmacion escrita"| APR
     EXEC --> AUDIT["redactSecrets + Bloqueo /molins y env<br/>data/audit.log (0600)"]
 ```
 
@@ -49,6 +54,10 @@ flowchart TD
 | `src/web-search.js` | Motor de consultas externas sin cuota Gemini: clasificación 0-Gemini (`classifyZeroGeminiQuery`), clima en tiempo real (`Open-Meteo`), noticias (`Google News RSS`) y búsqueda pública (`Wikipedia ES` + `DuckDuckGo Instant Answer`). |
 | `src/agents/index.js` | `AgentRegistry`: registra agentes especialistas, impide colisiones de herramientas y despacha cada `functionCall` al agente propietario. |
 | `src/agents/sysadmin.js` | Agente especialista `@sysadmin` para inspección y administración Linux segura. |
+| `src/agents/linkedin.js` | Agente especialista `@linkedin` para redactar posts técnicos anonimizados, generar diagramas PNG con vista previa en WhatsApp y publicar tras `aprobar <ID>`. |
+| `src/diagram-renderer.js` | Renderizador local SVG→PNG (`1200×675`, 8-bit) de diagramas de arquitectura para LinkedIn. |
+| `src/linkedin-client.js` | Cliente OAuth2 + API REST oficial de LinkedIn (subida de imágenes y publicación de posts en perfil personal). |
+| `scripts/linkedin-auth.js` | Script de un solo uso (`npm run linkedin:auth`) para completar OAuth2 local y guardar `data/linkedin_token.json` (`0600`). |
 | `src/security.js` | Lista blanca de comandos de solo lectura, validadores por subcomando, bloqueo de `/home/jgonzalezr/molins` y entorno del usuario, `ApprovalStore` (códigos hex de 4 caracteres con TTL), `redactSecrets` y `writeAuditLog`. |
 | `src/executor.js` | Ejecución aislada de comandos de solo lectura, comandos aprobados (`bash` con variables GitHub autorizadas, `sudo -S -k` con `LOGIN_ASISTENTE` solo por `stdin`) y apps gráficas en segundo plano (`detached: true`). |
 | `src/memory.js` | Carga de `prompts/SOUL.md` y gestión de memoria a largo plazo persistente en `data/MEMORY.md` (`0600`). |

@@ -80,6 +80,7 @@ test('validateReadOnlyCommand blocks sudo, shell chaining, writes, and sensitive
     'ls /home/jgonzalezr/molins',
     'cat /home/jgonzalezr/molins/README.md',
     'find ~/molins -maxdepth 2',
+    'cat data/linkedin_token.json',
   ];
 
   for (const cmd of dangerousCommands) {
@@ -163,8 +164,11 @@ test('authorized env vars permissions, child env isolation, and PAT redaction', 
     'ASISTENTE_GITHUB_REPO',
     'ASISTENTE_GITHUB_PAT',
     'ASISTENTE_GITHUB_USER',
+    'LINKEDIN_CLIENT_ID',
+    'LINKEDIN_CLIENT_SECRET',
   ]);
   assert.equal(isAuthorizedEnvVar('ASISTENTE_GITHUB_PAT'), true);
+  assert.equal(isAuthorizedEnvVar('LINKEDIN_CLIENT_SECRET'), true);
   assert.equal(isAuthorizedEnvVar('UNRELATED_USER_SECRET'), false);
 
   const prev = {
@@ -173,6 +177,8 @@ test('authorized env vars permissions, child env isolation, and PAT redaction', 
     ASISTENTE_GITHUB_REPO: process.env.ASISTENTE_GITHUB_REPO,
     ASISTENTE_GITHUB_PAT: process.env.ASISTENTE_GITHUB_PAT,
     ASISTENTE_GITHUB_USER: process.env.ASISTENTE_GITHUB_USER,
+    LINKEDIN_CLIENT_ID: process.env.LINKEDIN_CLIENT_ID,
+    LINKEDIN_CLIENT_SECRET: process.env.LINKEDIN_CLIENT_SECRET,
   };
 
   const fakePat = 'ghp_TestSecretToken123456+abc';
@@ -181,11 +187,13 @@ test('authorized env vars permissions, child env isolation, and PAT redaction', 
   process.env.ASISTENTE_GITHUB_REPO = 'demo-user/demo-repo';
   process.env.ASISTENTE_GITHUB_PAT = fakePat;
   process.env.ASISTENTE_GITHUB_USER = 'demo-user';
+  process.env.LINKEDIN_CLIENT_ID = 'fake-li-client-id';
+  process.env.LINKEDIN_CLIENT_SECRET = 'fake-li-client-secret-999';
 
   try {
     // getAuthorizedEnvStatus exposes only booleans, never values
     const status = getAuthorizedEnvStatus();
-    assert.equal(status.length, 5);
+    assert.equal(status.length, 7);
     for (const item of status) {
       assert.equal(item.configured, true);
       assert.equal('value' in item, false);
@@ -198,11 +206,14 @@ test('authorized env vars permissions, child env isolation, and PAT redaction', 
     assert.equal(roEnv.ASISTENTE_GITHUB_PAT, undefined);
     assert.equal(roEnv.ASISTENTE_GITHUB_REPO, undefined);
     assert.equal(roEnv.ASISTENTE_GITHUB_USER, undefined);
+    assert.equal(roEnv.LINKEDIN_CLIENT_ID, undefined);
+    assert.equal(roEnv.LINKEDIN_CLIENT_SECRET, undefined);
 
-    // Approved command env exposes ONLY the GitHub authorized vars, never LOGIN_ASISTENTE / GEMINI_API
+    // Approved command env exposes ONLY the GitHub authorized vars, never LOGIN_ASISTENTE / GEMINI_API / LINKEDIN_CLIENT_SECRET
     const approvedEnv = buildChildEnv({ allowApprovedEnvVars: true });
     assert.equal(approvedEnv.LOGIN_ASISTENTE, undefined);
     assert.equal(approvedEnv.GEMINI_API, undefined);
+    assert.equal(approvedEnv.LINKEDIN_CLIENT_SECRET, undefined);
     assert.equal(approvedEnv.ASISTENTE_GITHUB_REPO, 'demo-user/demo-repo');
     assert.equal(approvedEnv.ASISTENTE_GITHUB_PAT, fakePat);
     assert.equal(approvedEnv.ASISTENTE_GITHUB_USER, 'demo-user');

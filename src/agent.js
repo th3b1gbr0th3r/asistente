@@ -315,7 +315,7 @@ export class AssistantAgent {
     };
   }
 
-  async handleToolCall(call) {
+  async handleToolCall(call, extraCtx = {}) {
     const name = call.name;
     const args = call.args || {};
 
@@ -337,6 +337,7 @@ export class AssistantAgent {
       approvalStore: this.approvalStore,
       agent: this,
       memory: this.memory,
+      ...extraCtx,
     });
   }
 
@@ -383,7 +384,10 @@ export class AssistantAgent {
     return redactSecrets((response.text || '').trim());
   }
 
-  async chat(userMessage, { source = 'whatsapp', agentId = null, onToolStep = null } = {}) {
+  async chat(
+    userMessage,
+    { source = 'whatsapp', agentId = null, onToolStep = null, toolContext = {} } = {}
+  ) {
     const cleanInput = redactSecrets(String(userMessage || '').trim());
     if (!cleanInput) return '';
 
@@ -438,7 +442,7 @@ export class AssistantAgent {
               onToolStep({ round: round + 1, toolName: call.name, args: call.args || {} })
             ).catch(() => {});
           }
-          const output = await this.handleToolCall(call);
+          const output = await this.handleToolCall(call, { source, ...toolContext });
           responseParts.push({
             functionResponse: {
               id: call.id,

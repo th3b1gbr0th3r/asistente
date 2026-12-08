@@ -70,14 +70,19 @@ function createFakeAgent() {
   };
 }
 
-test('AgentRegistry registers default sysadmin agent and prevents duplicate tool names', () => {
+test('AgentRegistry registers default sysadmin and linkedin agents and prevents duplicate tool names', () => {
   const registry = createDefaultRegistry();
   const agents = registry.list();
-  assert.equal(agents.length, 1);
-  assert.equal(agents[0].id, 'sysadmin');
+  assert.equal(agents.length, 2);
+  assert.deepEqual(
+    agents.map((a) => a.id),
+    ['sysadmin', 'linkedin']
+  );
   assert.ok(agents[0].tools.includes('lock_screen'));
   assert.ok(agents[0].tools.includes('run_readonly_command'));
   assert.ok(agents[0].tools.includes('propose_admin_command'));
+  assert.ok(agents[1].tools.includes('linkedin_create_draft'));
+  assert.ok(agents[1].tools.includes('linkedin_propose_publish'));
 
   const custom = new AgentRegistry();
   custom.register({
@@ -245,6 +250,8 @@ test('LongTermMemory persists facts with 0600 perms and integrates with core com
       'ASISTENTE_GITHUB_REPO',
       'ASISTENTE_GITHUB_PAT',
       'ASISTENTE_GITHUB_USER',
+      'LINKEDIN_CLIENT_ID',
+      'LINKEDIN_CLIENT_SECRET',
     ]) {
       assert.ok(soul.includes(envName), `SOUL.md should list authorized env var ${envName}`);
     }

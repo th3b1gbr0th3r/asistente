@@ -95,6 +95,20 @@ function splitForWhatsApp(text, maxLen = 3800) {
   return chunks;
 }
 
+async function sendBotImage(sock, jid, imagePath, caption = '') {
+  if (!imagePath || !fs.existsSync(imagePath)) return;
+  const safeCaption = redactSecrets(formatForWhatsApp(caption || '')).trim();
+  const bodyCaption =
+    safeCaption && !safeCaption.startsWith(config.botPrefix)
+      ? `${config.botPrefix}${safeCaption}`
+      : safeCaption || undefined;
+  const sent = await sock.sendMessage(jid, {
+    image: fs.readFileSync(imagePath),
+    ...(bodyCaption ? { caption: bodyCaption.slice(0, 1000) } : {}),
+  });
+  trackSentId(sent?.key?.id);
+}
+
 async function sendBotReply(sock, jid, text) {
   const chunks = splitForWhatsApp(text);
   for (const chunk of chunks) {
@@ -420,6 +434,9 @@ async function connectWhatsApp() {
         core.setNotifier(async (text) => {
           await sendBotReply(sock, selfJid, text);
         });
+        core.setImageNotifier(async (imagePath, caption) => {
+          await sendBotImage(sock, selfJid, imagePath, caption);
+        });
       }
       sock.sendPresenceUpdate('unavailable').catch(() => {});
       console.log(`\n✅ Conectado a WhatsApp como ${me}`);
@@ -430,6 +447,7 @@ async function connectWhatsApp() {
     if (connection === 'close') {
       core.setWhatsAppStatus({ connected: false });
       core.setNotifier(null);
+      core.setImageNotifier(null);
       if (shuttingDown) return;
 
       const statusCode = lastDisconnect?.error?.output?.statusCode;

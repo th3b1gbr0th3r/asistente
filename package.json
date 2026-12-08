@@ -8,6 +8,7 @@
   "scripts": {
     "start": "node src/index.js",
     "cli": "node src/cli.js",
+    "linkedin:auth": "NODE_EXTRA_CA_CERTS=/etc/ssl/certs/ca-certificates.crt SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt node scripts/linkedin-auth.js",
     "test": "node --test test/*.test.js"
   },
   "keywords": [],

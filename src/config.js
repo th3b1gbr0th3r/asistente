@@ -17,6 +17,8 @@ export const AUTHORIZED_ENV_VARS = Object.freeze([
   'ASISTENTE_GITHUB_REPO',
   'ASISTENTE_GITHUB_PAT',
   'ASISTENTE_GITHUB_USER',
+  'LINKEDIN_CLIENT_ID',
+  'LINKEDIN_CLIENT_SECRET',
 ]);
 
 export const SECRET_ENV_VARS = Object.freeze([
@@ -24,6 +26,7 @@ export const SECRET_ENV_VARS = Object.freeze([
   'GEMINI_API',
   'GEMINI_API_KEY',
   'ASISTENTE_GITHUB_PAT',
+  'LINKEDIN_CLIENT_SECRET',
 ]);
 
 // Authorized variables exposed to explicitly user-approved non-sudo commands
@@ -50,6 +53,12 @@ export const config = {
   githubRepo: process.env.ASISTENTE_GITHUB_REPO || '',
   githubPat: process.env.ASISTENTE_GITHUB_PAT || '',
   githubUser: process.env.ASISTENTE_GITHUB_USER || '',
+  linkedinClientId: process.env.LINKEDIN_CLIENT_ID || '',
+  linkedinClientSecret: process.env.LINKEDIN_CLIENT_SECRET || '',
+  linkedinRedirectUri: process.env.LINKEDIN_REDIRECT_URI || 'http://127.0.0.1:8765/callback',
+  linkedinApiVersion: process.env.LINKEDIN_API_VERSION || '202611',
+  linkedinTokenPath: path.join(ROOT_DIR, 'data', 'linkedin_token.json'),
+  linkedinDraftsDir: path.join(ROOT_DIR, 'data', 'linkedin_drafts'),
   authorizedEnvVars: AUTHORIZED_ENV_VARS,
 
   // Bot behavior

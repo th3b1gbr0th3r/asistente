@@ -1,3 +1,4 @@
+import { linkedinAgent } from './linkedin.js';
 import { sysadminAgent } from './sysadmin.js';
 
 /**
@@ -73,5 +74,5 @@ export class AgentRegistry {
 }
 
 export function createDefaultRegistry() {
-  return new AgentRegistry([sysadminAgent]);
+  return new AgentRegistry([sysadminAgent, linkedinAgent]);
 }

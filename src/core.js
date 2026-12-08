@@ -2,6 +2,7 @@ import { AssistantAgent } from './agent.js';
 import { createDefaultRegistry } from './agents/index.js';
 import { config, getAuthorizedEnvStatus } from './config.js';
 import { executeApprovedCommand } from './executor.js';
+import { getLinkedInStatus } from './linkedin-client.js';
 import { LongTermMemory } from './memory.js';
 import { ApprovalStore, redactSecrets, writeAuditLog } from './security.js';
 import {
@@ -13,10 +14,19 @@ import {
 
 export function formatPendingList(items) {
   if (items.length === 0) {
-    return 'No hay comandos pendientes de aprobación.';
+    return 'No hay acciones pendientes de aprobación.';
   }
   const lines = items.map((item) => {
     const secsLeft = Math.max(0, Math.round((item.expiresAt - Date.now()) / 1000));
+    if (item.kind === 'agent_action') {
+      return [
+        `• *ID:* \`${item.id}\` [@${item.agentId}] (${item.riskLevel}, expira en ${secsLeft}s)`,
+        `  *Acción:* ${item.summary || item.action}`,
+        item.reason ? `  *Motivo:* ${item.reason}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
     const prefix = item.useSudo ? 'sudo ' : '';
     return [
       `• *ID:* \`${item.id}\` (${item.riskLevel}, expira en ${secsLeft}s)`,
@@ -26,7 +36,7 @@ export function formatPendingList(items) {
       .filter(Boolean)
       .join('\n');
   });
-  return `*Comandos pendientes:*\n\n${lines.join('\n\n')}\n\nResponde \`aprobar <ID>\` o \`rechazar <ID>\`.`;
+  return `*Acciones pendientes:*\n\n${lines.join('\n\n')}\n\nResponde \`aprobar <ID>\` o \`rechazar <ID>\`.`;
 }
 
 export function formatAgentsList(agents) {
@@ -98,6 +108,12 @@ function describeToolStep(toolName, args = {}) {
     const q = String(args.query || '').slice(0, 60);
     return q ? `buscando en internet: "${q}"` : 'buscando en internet';
   }
+  if (toolName === 'linkedin_create_draft') {
+    return 'generando borrador y diagrama de LinkedIn';
+  }
+  if (toolName === 'linkedin_propose_publish') {
+    return 'preparando propuesta de publicación en LinkedIn';
+  }
   return `ejecutando \`${toolName}\``;
 }
 
@@ -128,6 +144,7 @@ export class PersonalAssistantCore {
     this.turnTimeoutMs = turnTimeoutMs;
     this.queue = Promise.resolve();
     this.notifier = null;
+    this.imageNotifier = null;
     this.activeTasks = new Map();
     this.taskSeq = 0;
     this.whatsappState = {
@@ -138,6 +155,21 @@ export class PersonalAssistantCore {
 
   setNotifier(fn) {
     this.notifier = typeof fn === 'function' ? fn : null;
+  }
+
+  setImageNotifier(fn) {
+    this.imageNotifier = typeof fn === 'function' ? fn : null;
+  }
+
+  async notifyWhatsAppImage(imagePath, caption = '') {
+    const cleanCaption = redactSecrets(String(caption || '').trim());
+    if (!imagePath) return { ok: false, error: 'Ruta de imagen vacía.' };
+    if (!this.imageNotifier || !this.whatsappState.connected) {
+      return { ok: false, error: 'WhatsApp no está conectado en este momento.' };
+    }
+    await this.imageNotifier(imagePath, cleanCaption);
+    writeAuditLog('whatsapp_notify_image', { captionLength: cleanCaption.length });
+    return { ok: true };
   }
 
   async notifyWhatsApp(text) {
@@ -169,6 +201,7 @@ export class PersonalAssistantCore {
       uptimeSeconds: Math.floor(process.uptime()),
       rootPasswordConfigured: Boolean(config.rootPassword),
       authorizedEnvVars: getAuthorizedEnvStatus(),
+      linkedin: getLinkedInStatus(),
       whatsappConnected: this.whatsappState.connected,
       whatsappUser: this.whatsappState.user,
       pendingCount: this.approvalStore.list().length,
@@ -409,6 +442,11 @@ export class PersonalAssistantCore {
           : githubConfiguredCount > 0
             ? `parcial (${githubConfiguredCount}/${githubVars.length}) ⚠️`
             : 'NO definidas ⚠️';
+      const linkedinLabel = st.linkedin?.authenticated
+        ? `conectado ✅ (${st.linkedin.name || 'activo'}, expira en ${st.linkedin.expiresInDays}d)`
+        : st.linkedin?.expired
+          ? 'token caducado ⚠️ (ejecuta npm run linkedin:auth)'
+          : 'pendiente de OAuth ⚠️ (ejecuta npm run linkedin:auth)';
       await emit(
         [
           '*Estado del asistente*',
@@ -417,6 +455,7 @@ export class PersonalAssistantCore {
           `• Tiempo activo: ${uptimeMin} min`,
           `• Contraseña root (\`LOGIN_ASISTENTE\`): ${st.rootPasswordConfigured ? 'configurada ✅' : 'NO definida ⚠️'}`,
           `• Variables GitHub autorizadas (\`ASISTENTE_GITHUB_*\`): ${githubLabel}`,
+          `• LinkedIn (\`@linkedin\`): ${linkedinLabel}`,
           `• Agentes activos: ${st.agents.map((a) => `@${a.id}`).join(', ') || 'ninguno'}`,
           `• Comandos pendientes: ${st.pendingCount}`,
           `• Tareas activas: ${st.activeTasksCount}`,
@@ -468,6 +507,43 @@ export class PersonalAssistantCore {
           const record = this.approvalStore.take(approvalIntent.id);
           if (!record) {
             await emit('No encontré ningún comando pendiente con ese código (puede haber expirado).');
+            return { messages: emitted, reply: emitted.join('\n\n') };
+          }
+
+          if (record.kind === 'agent_action') {
+            const targetAgent = this.registry.get(record.agentId);
+            if (!targetAgent || typeof targetAgent.executeApprovedAction !== 'function') {
+              await emit(`El agente \`@${record.agentId}\` no soporta la ejecución de acciones aprobadas.`);
+              return { messages: emitted, reply: emitted.join('\n\n') };
+            }
+
+            await emit(`Ejecutando \`${record.id}\` (@${record.agentId}): ${record.summary || record.action}...`);
+            writeAuditLog('approved_agent_action_exec', {
+              id: record.id,
+              agentId: record.agentId,
+              action: record.action,
+            });
+            const actionRes = await targetAgent.executeApprovedAction(record, {
+              approvalStore: this.approvalStore,
+              agent: this.agent,
+              memory: this.memory,
+              notifyImage: (imagePath, caption) => this.notifyWhatsAppImage(imagePath, caption),
+            });
+            writeAuditLog('approved_agent_action_result', {
+              id: record.id,
+              agentId: record.agentId,
+              action: record.action,
+              ok: Boolean(actionRes?.ok),
+            });
+
+            const statusIcon = actionRes?.ok ? '✅' : '❌';
+            const body = actionRes?.message || (actionRes?.ok ? 'Acción completada.' : actionRes?.error || 'Error ejecutando la acción.');
+            this.agent.appendToHistory?.(
+              'user',
+              `[Evento del sistema] El usuario aprobó y ejecutó la acción ${record.id} (@${record.agentId}:${record.action}): ${record.summary}`
+            );
+            this.agent.appendToHistory?.('model', body);
+            await emit(`${statusIcon} ${body}`);
             return { messages: emitted, reply: emitted.join('\n\n') };
           }
 
@@ -585,6 +661,9 @@ export class PersonalAssistantCore {
       const reply = await this.agent.chat(promptText, {
         source,
         agentId: targetAgentId,
+        toolContext: {
+          notifyImage: (imagePath, caption) => this.notifyWhatsAppImage(imagePath, caption),
+        },
         onToolStep: async ({ round, toolName, args }) => {
           const stepLabel = describeToolStep(toolName, args);
           taskEntry.currentStep = stepLabel;
