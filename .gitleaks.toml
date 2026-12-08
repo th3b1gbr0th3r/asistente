@@ -1,0 +1,15 @@
+title = "Gitleaks configuration for asistente"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow synthetic fake test fixtures and templates"
+paths = [
+  '''^\.env\.example$''',
+  '''^scripts/check-secrets\.js$''',
+  '''^package-lock\.json$''',
+]
+regexes = [
+  '''(?i)(FakeKey|FakeGemini|FakeLinkedIn|TestSecretToken|SuperSecret|fake-li-client-secret|fake-root-pass)''',
+]
