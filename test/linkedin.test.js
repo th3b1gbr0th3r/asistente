@@ -9,6 +9,7 @@ import { createMarketingAgent } from '../src/agents/marketing.js';
 import { PersonalAssistantCore } from '../src/core.js';
 import { buildArchitectureSvg, renderArchitecturePng } from '../src/diagram-renderer.js';
 import {
+  escapeLinkedInCommentary,
   getLinkedInStatus,
   publishLinkedInPost,
   saveLinkedInToken,
@@ -658,4 +659,20 @@ test('@linkedin auto-archives numbered posts into @marketing repo knowledge base
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('escapeLinkedInCommentary escapes Little Text reserved chars while preserving URLs and hashtags', () => {
+  const raw =
+    'Proyecto Aegis (Parte 1): [Zero-Trust] *importante* _test_ @user ~a~ | <tag> #DevSecOps #Kubernetes https://example.com/path_with_underscore/a.html';
+  const escaped = escapeLinkedInCommentary(raw);
+  assert.match(escaped, /\\\(Parte 1\\\)/);
+  assert.match(escaped, /\\\[Zero-Trust\\\]/);
+  assert.match(escaped, /\\\*importante\\\*/);
+  assert.match(escaped, /\\_test\\_/);
+  assert.match(escaped, /\\@user/);
+  assert.match(escaped, /\\~a\\~/);
+  assert.match(escaped, /\\\|/);
+  assert.match(escaped, /\\<tag\\>/);
+  assert.match(escaped, /#DevSecOps #Kubernetes/);
+  assert.match(escaped, /https:\/\/example\.com\/path_with_underscore\/a\.html/);
 });

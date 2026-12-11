@@ -6,6 +6,27 @@ import { redactSecrets, registerRuntimeSecret, writeAuditLog } from './security.
 const DEFAULT_TIMEOUT_MS = 20000;
 export const LINKEDIN_ACTIVITY_FALLBACK_URL = 'https://www.linkedin.com/in/me/recent-activity/all/';
 
+/**
+ * Escapes reserved characters for LinkedIn's REST Posts API "Little Text Format"
+ * (\\ | { } @ [ ] ( ) < > * _ ~ and non-hashtag #) so LinkedIn never silently
+ * truncates commentary on parentheses or symbols, while preserving URLs and #hashtags.
+ */
+export function escapeLinkedInCommentary(text) {
+  const input = String(text || '');
+  const urlPattern = /(https?:\/\/[^\s]+)/g;
+  return input
+    .split(urlPattern)
+    .map((segment, idx) => {
+      if (idx % 2 === 1) {
+        return segment.replace(/([()[\]{}<>|\\])/g, '\\$1');
+      }
+      return segment
+        .replace(/([\\|{}@[\]()<>*_~])/g, '\\$1')
+        .replace(/#(?!\p{L}|\p{N})/gu, '\\#');
+    })
+    .join('');
+}
+
 function extractPostUrn(res, resText) {
   const headerUrn =
     res.headers?.get?.('x-restli-id') ||
@@ -392,10 +413,11 @@ export async function publishLinkedInPost(
     );
   }
 
-  const safeCommentary = redactSecrets(String(text || '').trim());
-  if (!safeCommentary) {
+  const rawCommentary = redactSecrets(String(text || '').trim());
+  if (!rawCommentary) {
     throw new Error('El texto del post de LinkedIn está vacío.');
   }
+  const safeCommentary = escapeLinkedInCommentary(rawCommentary);
   if (safeCommentary.length > LINKEDIN_MAX_POST_CHARS) {
     throw new Error(
       `El texto del post supera el límite de LinkedIn (${safeCommentary.length}/${LINKEDIN_MAX_POST_CHARS} caracteres).`

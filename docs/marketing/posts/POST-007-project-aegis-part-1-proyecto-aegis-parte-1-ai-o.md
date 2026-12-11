@@ -8,8 +8,8 @@ visibility: "PUBLIC"
 draft_id: "LI-4A49"
 format: "vídeo MP4"
 title: "Project Aegis (Part 1) / Proyecto Aegis (Parte 1): AI on defense against Kubernetes CVEs"
-post_urn: "urn:li:ugcPost:7537092406501109760"
-post_url: "https://www.linkedin.com/feed/update/urn:li:ugcPost:7537092406501109760/"
+post_urn: "urn:li:ugcPost:7537096442428137472"
+post_url: "https://www.linkedin.com/feed/update/urn:li:ugcPost:7537096442428137472/"
 text_length: 2442
 ---
 
@@ -19,7 +19,7 @@ text_length: 2442
 - **Canal / Visibilidad:** linkedin (PUBLIC)
 - **Formato:** vídeo MP4
 - **Draft ID:** `LI-4A49`
-- **Enlace publicado:** https://www.linkedin.com/feed/update/urn:li:ugcPost:7537092406501109760/
+- **Enlace publicado:** https://www.linkedin.com/feed/update/urn:li:ugcPost:7537096442428137472/
 - **Piezas adjuntas:** LI-4A49-video.mp4
 
 ## Estrategia y ángulo
