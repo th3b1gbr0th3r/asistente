@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { AgentRegistry } from '../src/agents/index.js';
 import { createLinkedInAgent } from '../src/agents/linkedin.js';
+import { createMarketingAgent } from '../src/agents/marketing.js';
 import { PersonalAssistantCore } from '../src/core.js';
 import { buildArchitectureSvg, renderArchitecturePng } from '../src/diagram-renderer.js';
 import {
@@ -222,6 +223,438 @@ test('@linkedin creates draft + PNG preview and requires written text approval t
     assert.equal(publishedCalls[0].imagePath, draftRes.image_path);
     assert.match(approveRes.reply, /Post publicado en LinkedIn/);
     assert.match(approveRes.reply, /urn:li:share:999/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('publishLinkedInPost supports multiImage posts, detects image MIME, and enforces 3000-char limit', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asistente-li-multi-'));
+  const tokenPath = path.join(tmpDir, 'linkedin_token.json');
+  const pngPath = path.join(tmpDir, 'one.png');
+  const jpgPath = path.join(tmpDir, 'two.jpg');
+  fs.writeFileSync(pngPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  fs.writeFileSync(jpgPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0]));
+
+  saveLinkedInToken(
+    {
+      accessToken: 'AQV_MultiTestToken_123456',
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      personUrn: 'urn:li:person:multi123',
+      name: 'Demo Multi',
+    },
+    tokenPath
+  );
+
+  try {
+    // Reject >3000 chars before hitting API
+    await assert.rejects(
+      () =>
+        publishLinkedInPost(
+          { text: 'a'.repeat(3001), tokenPath },
+          async () => {
+            throw new Error('Should not call fetch when commentary exceeds 3000 chars');
+          }
+        ),
+      /supera el límite de LinkedIn/
+    );
+
+    let uploadIndex = 0;
+    const putContentTypes = [];
+    let capturedBody = null;
+    const mockFetch = async (url, opts) => {
+      if (String(url).includes('/rest/images?action=initializeUpload')) {
+        uploadIndex += 1;
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              value: {
+                uploadUrl: `https://api.linkedin.com/mediaUpload/slot-${uploadIndex}`,
+                image: `urn:li:image:img${uploadIndex}`,
+              },
+            });
+          },
+        };
+      }
+      if (String(url).includes('/mediaUpload/slot-')) {
+        putContentTypes.push(opts.headers['Content-Type']);
+        return { ok: true, status: 201, async text() { return ''; } };
+      }
+      if (String(url).includes('/rest/posts')) {
+        capturedBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 201,
+          headers: new Map([['x-restli-id', 'urn:li:share:70000000002']]),
+          async text() { return ''; },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const res = await publishLinkedInPost(
+      {
+        text: 'Post multi-imagen con dos piezas visuales.',
+        images: [
+          { path: pngPath, altText: 'Primera imagen PNG' },
+          { path: jpgPath, altText: 'Segunda imagen JPG' },
+        ],
+        tokenPath,
+      },
+      mockFetch
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.hasImage, true);
+    assert.equal(res.imageCount, 2);
+    assert.deepEqual(putContentTypes, ['image/png', 'image/jpeg']);
+    assert.deepEqual(capturedBody.content, {
+      multiImage: {
+        images: [
+          { id: 'urn:li:image:img1', altText: 'Primera imagen PNG' },
+          { id: 'urn:li:image:img2', altText: 'Segunda imagen JPG' },
+        ],
+      },
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@linkedin attaches multiple local images, copies them into draftsDir with 0600 perms, and blocks forbidden paths', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asistente-li-attach-'));
+  const draftsDir = path.join(tmpDir, 'drafts');
+  const assetsDir = path.join(tmpDir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+  const img1 = path.join(assetsDir, 'flujo.png');
+  const img2 = path.join(assetsDir, 'caso.png');
+  fs.writeFileSync(img1, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+  fs.writeFileSync(img2, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a]));
+
+  const publishedCalls = [];
+  const imagePreviews = [];
+  const linkedin = createLinkedInAgent({
+    draftsDir,
+    tokenPath: path.join(tmpDir, 'token.json'),
+    statusFn: () => ({ clientConfigured: true, authenticated: true, expired: false, expiresInDays: 50, name: 'Demo' }),
+    publishPost: async (opts) => {
+      publishedCalls.push(opts);
+      return {
+        ok: true,
+        hasImage: true,
+        imageCount: opts.images?.length || 0,
+        postUrn: 'urn:li:share:1234',
+        postUrl: 'https://www.linkedin.com/feed/update/urn:li:share:1234/',
+      };
+    },
+  });
+
+  const approvalStore = new ApprovalStore(60);
+  try {
+    // Forbidden path blocked
+    const forbiddenRes = await linkedin.handleToolCall({
+      name: 'linkedin_create_draft',
+      args: {
+        title: 'Prohibido',
+        text: 'Prueba',
+        image_paths: ['/home/jgonzalezr/molins/secret.png'],
+      },
+    });
+    assert.equal(forbiddenRes.status, 'error');
+    assert.match(forbiddenRes.error, /prohibida/i);
+
+    // >3000 chars blocked
+    const longRes = await linkedin.handleToolCall({
+      name: 'linkedin_create_draft',
+      args: {
+        title: 'Largo',
+        text: 'x'.repeat(3005),
+      },
+    });
+    assert.equal(longRes.status, 'error');
+    assert.match(longRes.error, /límite de LinkedIn/i);
+
+    // Valid multi-image draft
+    const draftRes = await linkedin.handleToolCall(
+      {
+        name: 'linkedin_create_draft',
+        args: {
+          title: 'Caso th3b1gbr0th3r IT + DBM',
+          text: 'Resumen del caso con dos imágenes oficiales.',
+          image_paths: [img1, img2],
+          image_alt_texts: ['Flujo de trabajo', 'Caso real DBM'],
+        },
+      },
+      {
+        approvalStore,
+        notifyImage: async (p, c) => {
+          imagePreviews.push({ p, c });
+          return { ok: true };
+        },
+      }
+    );
+
+    assert.equal(draftRes.status, 'ok');
+    assert.equal(draftRes.image_count, 2);
+    assert.equal(draftRes.previews_sent_count, 2);
+    assert.equal(imagePreviews.length, 2);
+    for (const p of draftRes.image_paths) {
+      assert.ok(p.startsWith(draftsDir));
+      assert.equal(fs.statSync(p).mode & 0o777, 0o600);
+    }
+
+    const propRes = await linkedin.handleToolCall(
+      { name: 'linkedin_propose_publish', args: { draft_id: draftRes.draft_id } },
+      { approvalStore }
+    );
+    assert.equal(propRes.status, 'pending_approval');
+    assert.equal(propRes.image_count, 2);
+
+    const record = approvalStore.take(propRes.approval_id);
+    const execRes = await linkedin.executeApprovedAction(record);
+    assert.equal(execRes.ok, true);
+    assert.equal(publishedCalls.length, 1);
+    assert.equal(publishedCalls[0].images.length, 2);
+    assert.match(execRes.message, /con 2 imágenes adjuntas/);
+
+    // Published draft cannot be updated
+    const publishedUpdate = await linkedin.handleToolCall({
+      name: 'linkedin_update_draft',
+      args: { draft_id: draftRes.draft_id, text: 'Intento de editar publicado' },
+    });
+    assert.equal(publishedUpdate.status, 'error');
+    assert.match(publishedUpdate.error, /ya está publicado/i);
+
+    // Unpublished draft can be inspected and updated
+    const draft2 = await linkedin.handleToolCall({
+      name: 'linkedin_create_draft',
+      args: { title: 'Borrador editable', text: 'Texto inicial' },
+    });
+    const fetched = await linkedin.handleToolCall({
+      name: 'linkedin_get_draft',
+      args: { draft_id: draft2.draft_id },
+    });
+    assert.equal(fetched.status, 'ok');
+    assert.equal(fetched.draft.text, 'Texto inicial');
+
+    const updated = await linkedin.handleToolCall({
+      name: 'linkedin_update_draft',
+      args: {
+        draft_id: draft2.draft_id,
+        title: 'Borrador revisado por mkt',
+        text: 'Texto revisado sin emojis.',
+        image_paths: [img1],
+        image_alt_texts: ['Flujo oficial'],
+      },
+    });
+    assert.equal(updated.status, 'ok');
+    assert.equal(updated.image_count, 1);
+    const fetchedAfter = await linkedin.handleToolCall({
+      name: 'linkedin_get_draft',
+      args: { draft_id: draft2.draft_id },
+    });
+    assert.equal(fetchedAfter.draft.title, 'Borrador revisado por mkt');
+    assert.equal(fetchedAfter.draft.text, 'Texto revisado sin emojis.');
+    assert.equal(fetchedAfter.draft.image_count, 1);
+
+    // Always provides a publication link even if API omits x-restli-id header
+    const noUrlAgent = createLinkedInAgent({
+      draftsDir,
+      tokenPath: path.join(tmpDir, 'token.json'),
+      statusFn: () => ({ clientConfigured: true, authenticated: true, expired: false, expiresInDays: 50, name: 'Demo' }),
+      publishPost: async () => ({ ok: true, hasImage: false, imageCount: 0, postUrn: '', postUrl: null }),
+    });
+    const prop2 = await noUrlAgent.handleToolCall(
+      { name: 'linkedin_propose_publish', args: { draft_id: draft2.draft_id } },
+      { approvalStore }
+    );
+    const exec2 = await noUrlAgent.executeApprovedAction(approvalStore.take(prop2.approval_id));
+    assert.equal(exec2.ok, true);
+    assert.match(exec2.postUrl, /^https:\/\/www\.linkedin\.com\//);
+    assert.match(exec2.message, /Enlace a la publicación: https:\/\/www\.linkedin\.com\//);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('publishLinkedInPost supports MP4 video upload (init, chunk PUT, finalize, poll, post)', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asistente-li-vid-'));
+  const tokenPath = path.join(tmpDir, 'linkedin_token.json');
+  const vidPath = path.join(tmpDir, 'demo.mp4');
+  fs.writeFileSync(vidPath, Buffer.alloc(1024, 0x42));
+
+  saveLinkedInToken(
+    {
+      accessToken: 'AQV_VideoToken_123456',
+      expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
+      personUrn: 'urn:li:person:vid123',
+      name: 'Demo Video',
+    },
+    tokenPath
+  );
+
+  try {
+    let capturedPostBody = null;
+    const steps = [];
+    const mockFetch = async (url, opts) => {
+      const u = String(url);
+      if (u.includes('/rest/videos?action=initializeUpload')) {
+        steps.push('init');
+        return {
+          ok: true,
+          status: 200,
+          async text() {
+            return JSON.stringify({
+              value: {
+                video: 'urn:li:video:D4D10AQVidTest',
+                uploadToken: 'tok-1',
+                uploadInstructions: [
+                  { firstByte: 0, lastByte: 1023, uploadUrl: 'https://api.linkedin.com/dms/part-1' },
+                ],
+              },
+            });
+          },
+        };
+      }
+      if (u.includes('/dms/part-1')) {
+        steps.push('put');
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([['etag', '"etag-part-1"']]),
+          async text() { return ''; },
+        };
+      }
+      if (u.includes('/rest/videos?action=finalizeUpload')) {
+        steps.push('finalize');
+        const finBody = JSON.parse(opts.body);
+        assert.deepEqual(finBody.finalizeUploadRequest.uploadedPartIds, ['etag-part-1']);
+        return { ok: true, status: 200, async text() { return ''; } };
+      }
+      if (u.includes('/rest/videos/urn%3Ali%3Avideo%3AD4D10AQVidTest')) {
+        steps.push('poll');
+        return { ok: true, status: 200, async text() { return JSON.stringify({ status: 'AVAILABLE' }); } };
+      }
+      if (u.includes('/rest/posts')) {
+        steps.push('post');
+        capturedPostBody = JSON.parse(opts.body);
+        return {
+          ok: true,
+          status: 201,
+          headers: new Map([['x-restli-id', 'urn:li:ugcPost:70000000099']]),
+          async text() { return ''; },
+        };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const res = await publishLinkedInPost(
+      {
+        text: 'Post con vídeo MP4 de automatización.',
+        videoPath: vidPath,
+        videoTitle: 'Automatización DevOps',
+        tokenPath,
+        videoPollIntervalMs: 0,
+      },
+      mockFetch
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.hasVideo, true);
+    assert.equal(res.postUrl, 'https://www.linkedin.com/feed/update/urn:li:ugcPost:70000000099/');
+    assert.deepEqual(steps, ['init', 'put', 'finalize', 'poll', 'post']);
+    assert.deepEqual(capturedPostBody.content, {
+      media: {
+        id: 'urn:li:video:D4D10AQVidTest',
+        title: 'Automatización DevOps',
+      },
+    });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('@linkedin auto-archives numbered posts into @marketing repo knowledge base with INDEX.md', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asistente-mkt-'));
+  const draftsDir = path.join(tmpDir, 'drafts');
+  const postsDir = path.join(tmpDir, 'posts');
+  const playbookPath = path.join(tmpDir, 'PLAYBOOK.md');
+  fs.writeFileSync(playbookPath, '# Playbook Demo\nReglas de copy.\n', 'utf8');
+
+  const linkedin = createLinkedInAgent({
+    draftsDir,
+    tokenPath: path.join(tmpDir, 'token.json'),
+    marketingPostsDir: postsDir,
+    statusFn: () => ({ clientConfigured: true, authenticated: true, expired: false, expiresInDays: 50, name: 'Demo' }),
+    publishPost: async ({ text }) => ({
+      ok: true,
+      hasImage: false,
+      hasVideo: false,
+      imageCount: 0,
+      postUrn: `urn:li:share:${text.length}`,
+      postUrl: `https://www.linkedin.com/feed/update/urn:li:share:${text.length}/`,
+    }),
+  });
+
+  const marketing = createMarketingAgent({ postsDir, playbookPath });
+  const approvalStore = new ApprovalStore(60);
+
+  try {
+    // Publish post 1 -> POST-001
+    const d1 = await linkedin.handleToolCall({
+      name: 'linkedin_create_draft',
+      args: { title: 'Primer caso real', text: 'Historia real de automatización número uno.' },
+    });
+    const p1 = await linkedin.handleToolCall(
+      { name: 'linkedin_propose_publish', args: { draft_id: d1.draft_id } },
+      { approvalStore }
+    );
+    const e1 = await linkedin.executeApprovedAction(approvalStore.take(p1.approval_id));
+    assert.equal(e1.ok, true);
+    assert.equal(e1.marketingPostId, 'POST-001');
+    assert.match(e1.message, /Archivado por @marketing: `POST-001`/);
+
+    // Publish post 2 -> POST-002
+    const d2 = await linkedin.handleToolCall({
+      name: 'linkedin_create_draft',
+      args: { title: 'Segundo caso DevOps', text: 'Historia real número dos con más detalle técnico.' },
+    });
+    const p2 = await linkedin.handleToolCall(
+      { name: 'linkedin_propose_publish', args: { draft_id: d2.draft_id } },
+      { approvalStore }
+    );
+    const e2 = await linkedin.executeApprovedAction(approvalStore.take(p2.approval_id));
+    assert.equal(e2.ok, true);
+    assert.equal(e2.marketingPostId, 'POST-002');
+
+    // Verify INDEX.md and @marketing tools
+    const indexMd = fs.readFileSync(path.join(postsDir, 'INDEX.md'), 'utf8');
+    assert.match(indexMd, /POST-001/);
+    assert.match(indexMd, /POST-002/);
+
+    const listRes = await marketing.handleToolCall({ name: 'marketing_list_posts', args: {} });
+    assert.equal(listRes.status, 'ok');
+    assert.equal(listRes.count, 2);
+    assert.equal(listRes.next_post_id, 'POST-003');
+
+    const updateRes = await marketing.handleToolCall({
+      name: 'marketing_update_post_notes',
+      args: {
+        post_id: 'POST-002',
+        learnings: '- El gancho en primera persona duplicó los comentarios.',
+      },
+    });
+    assert.equal(updateRes.status, 'ok');
+
+    const readRes = await marketing.handleToolCall({ name: 'marketing_read_post', args: { post_id: '2' } });
+    assert.equal(readRes.status, 'ok');
+    assert.match(readRes.content, /duplicó los comentarios/);
+
+    const pbRes = await marketing.handleToolCall({ name: 'marketing_get_playbook', args: {} });
+    assert.equal(pbRes.status, 'ok');
+    assert.match(pbRes.content, /Playbook Demo/);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

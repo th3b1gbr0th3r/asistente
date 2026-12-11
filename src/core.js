@@ -114,6 +114,15 @@ function describeToolStep(toolName, args = {}) {
   if (toolName === 'linkedin_propose_publish') {
     return 'preparando propuesta de publicación en LinkedIn';
   }
+  if (toolName === 'marketing_list_posts' || toolName === 'marketing_read_post') {
+    return 'consultando archivo de publicaciones (@marketing)';
+  }
+  if (toolName === 'marketing_get_playbook') {
+    return 'consultando playbook de marketing';
+  }
+  if (toolName === 'marketing_update_post_notes') {
+    return 'guardando aprendizajes en el archivo de marketing';
+  }
   return `ejecutando \`${toolName}\``;
 }
 
@@ -537,7 +546,10 @@ export class PersonalAssistantCore {
             });
 
             const statusIcon = actionRes?.ok ? '✅' : '❌';
-            const body = actionRes?.message || (actionRes?.ok ? 'Acción completada.' : actionRes?.error || 'Error ejecutando la acción.');
+            let body = actionRes?.message || (actionRes?.ok ? 'Acción completada.' : actionRes?.error || 'Error ejecutando la acción.');
+            if (actionRes?.ok && actionRes?.postUrl && !body.includes(actionRes.postUrl)) {
+              body = `${body}\n• Enlace: ${actionRes.postUrl}`;
+            }
             this.agent.appendToHistory?.(
               'user',
               `[Evento del sistema] El usuario aprobó y ejecutó la acción ${record.id} (@${record.agentId}:${record.action}): ${record.summary}`

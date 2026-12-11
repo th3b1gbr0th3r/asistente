@@ -20,7 +20,7 @@ flowchart TD
     FAST --> WEB0["Clima, Noticias y Busqueda<br/>Open-Meteo, Google News RSS, Wikipedia, DDG"]
     FAST --> APR["Confirmacion escrita<br/>aprobar ID / rechazar ID"]
 
-    CORE -->|"Turnos agenticos o @sysadmin / @linkedin"| ORCH["AssistantAgent (src/agent.js)<br/>Orquestador Principal + Gemini"]
+    CORE -->|"Turnos agenticos o @sysadmin / @marketing / @linkedin"| ORCH["AssistantAgent (src/agent.js)<br/>Orquestador Principal + Gemini"]
 
     ORCH --> BASE["Herramientas Base del Orquestador"]
     BASE --> MEM["remember_fact / forget_fact<br/>data/MEMORY.md"]
@@ -28,19 +28,24 @@ flowchart TD
 
     ORCH --> REG["AgentRegistry (src/agents/index.js)"]
     REG --> SYS["Agente Especialista:<br/>@sysadmin (src/agents/sysadmin.js)"]
+    REG --> MKT["Agente Especialista:<br/>@marketing (src/agents/marketing.js)"]
     REG --> LI["Agente Especialista:<br/>@linkedin (src/agents/linkedin.js)"]
 
-    SYS --> RO["run_readonly_command<br/>Whitelist estricta sin sudo"]
+    SYS --> RO["run_readonly_command<br/>Whitelist estricta + analisis de repos"]
     SYS --> LOCK["lock_screen<br/>Bloqueo inmediato Cinnamon/loginctl"]
     SYS --> PROP["propose_admin_command<br/>Codigo 4 hex + TTL en ApprovalStore"]
 
-    LI --> LIDRAFT["linkedin_create_draft<br/>Anonimizacion + PNG 1200x675 + Preview WA"]
-    LI --> LIPROP["linkedin_propose_publish<br/>Codigo 4 hex + TTL en ApprovalStore"]
+    MKT --> PLAY["Playbook y Archivo Numerado<br/>docs/marketing/PLAYBOOK.md + POST-NNN"]
+    MKT --> GHP["Publicacion previa en GitHub Pages<br/>JGR Tech Lab (ES/EN + OG + Video HTML5)"]
 
-    APR --> EXEC["executor.js + security.js + linkedin-client.js<br/>bash / detached / sudo -S -k / LinkedIn REST API"]
+    LI --> LIDRAFT["linkedin_create_draft / update_draft<br/>Anonimizacion + PNG/GIF/MP4 + Preview WA"]
+    LI --> LIPROP["linkedin_propose_publish / delete<br/>Codigo 4 hex + TTL en ApprovalStore"]
+
+    APR --> EXEC["executor.js + security.js + linkedin-client.js<br/>bash / detached / sudo -S -k / LinkedIn REST API (/rest/videos)"]
     RO --> EXEC
     PROP -.->|"Solo tras confirmacion escrita"| APR
     LIPROP -.->|"Solo tras confirmacion escrita"| APR
+    EXEC -.->|"Al publicar: postUrl + archivo automatico"| PLAY
     EXEC --> AUDIT["redactSecrets + Bloqueo /molins y env<br/>data/audit.log (0600)"]
 ```
 
@@ -52,12 +57,15 @@ flowchart TD
 | `src/core.js` | Núcleo compartido independiente del canal: cola serializada, ruta rápida **0-Gemini** (comandos, clima, noticias, búsqueda), seguimiento de tareas activas (`/tareas`), avisos proactivos (`notifyWhatsApp`), enrutado `@agente` y aprobaciones. |
 | `src/agent.js` | `AssistantAgent`: integración con `@google/genai`, compilación del prompt (`prompts/SOUL.md` + tiempo real + `data/MEMORY.md`), historial (`data/history.json`), herramientas base (`remember_fact`, `forget_fact`, `web_search`), bucle de herramientas y transcripción de audio. |
 | `src/web-search.js` | Motor de consultas externas sin cuota Gemini: clasificación 0-Gemini (`classifyZeroGeminiQuery`), clima en tiempo real (`Open-Meteo`), noticias (`Google News RSS`) y búsqueda pública (`Wikipedia ES` + `DuckDuckGo Instant Answer`). |
-| `src/agents/index.js` | `AgentRegistry`: registra agentes especialistas, impide colisiones de herramientas y despacha cada `functionCall` al agente propietario. |
-| `src/agents/sysadmin.js` | Agente especialista `@sysadmin` para inspección y administración Linux segura. |
-| `src/agents/linkedin.js` | Agente especialista `@linkedin` para redactar posts técnicos anonimizados, generar diagramas PNG con vista previa en WhatsApp y publicar tras `aprobar <ID>`. |
+| `src/agents/index.js` | `AgentRegistry`: registra agentes especialistas (`@sysadmin`, `@marketing`, `@linkedin`), impide colisiones de herramientas y despacha cada `functionCall` al agente propietario. |
+| `src/agents/sysadmin.js` | Agente especialista `@sysadmin` para inspección y administración Linux segura, y análisis técnico en solo lectura de repositorios de arquitectura. |
+| `src/agents/marketing.js` | Agente especialista `@marketing` para estrategia editorial, gestión de `docs/marketing/PLAYBOOK.md`, archivo numerado reutilizable (`POST-NNN`) y flujo de publicación previa en GitHub Pages (`JGR Tech Lab`). |
+| `src/agents/linkedin.js` | Agente especialista `@linkedin` para redactar/actualizar borradores anonimizados, adjuntar diagramas PNG, GIFs o **vídeos MP4 nativos**, enviar vistas previas, publicar/eliminar tras `aprobar <ID>`, devolver siempre `postUrl` y archivar automáticamente `POST-NNN`. |
 | `src/diagram-renderer.js` | Renderizador local SVG→PNG (`1200×675`, 8-bit) de diagramas de arquitectura para LinkedIn. |
-| `src/linkedin-client.js` | Cliente OAuth2 + API REST oficial de LinkedIn (subida de imágenes y publicación de posts en perfil personal). |
+| `src/linkedin-client.js` | Cliente OAuth2 + API REST oficial de LinkedIn (subida de imágenes, subida multiparte de vídeos nativos `/rest/videos` con `ETag` y polling, publicación y borrado en perfil personal). |
+| `docs/marketing/` | Base de conocimiento editorial viva: `PLAYBOOK.md` (reglas, recetas de vídeo y pipeline), `PENDIENTES.md` y archivo correlativo `posts/INDEX.md` (`POST-001`, `POST-002`, ...). |
 | `scripts/linkedin-auth.js` | Script de un solo uso (`npm run linkedin:auth`) para completar OAuth2 local y guardar `data/linkedin_token.json` (`0600`). |
+| `scripts/check-secrets.js` | Auditoría previa a commit para detectar posibles secretos, credenciales o rutas restringidas antes de subir cambios a GitHub. |
 | `src/security.js` | Lista blanca de comandos de solo lectura, validadores por subcomando, bloqueo de `/home/jgonzalezr/molins` y entorno del usuario, `ApprovalStore` (códigos hex de 4 caracteres con TTL), `redactSecrets` y `writeAuditLog`. |
 | `src/executor.js` | Ejecución aislada de comandos de solo lectura, comandos aprobados (`bash` con variables GitHub autorizadas, `sudo -S -k` con `LOGIN_ASISTENTE` solo por `stdin`) y apps gráficas en segundo plano (`detached: true`). |
 | `src/memory.js` | Carga de `prompts/SOUL.md` y gestión de memoria a largo plazo persistente en `data/MEMORY.md` (`0600`). |
@@ -198,20 +206,46 @@ asistente --standalone /agentes
 
 ---
 
-## 5. Seguridad, privacidad y variables de entorno
+## 5. Capas editoriales y publicación previa en GitHub Pages (`@sysadmin` → GitHub Pages → `@marketing` → `@linkedin`)
+
+El asistente incorpora un flujo completo de publicación técnica por capas para convertir arquitecturas y casos reales en artículos estáticos y publicaciones de LinkedIn con control humano obligatorio en cada paso:
+
+```mermaid
+flowchart LR
+    REPO["1. Repo / Caso técnico"] --> SYS["2. @sysadmin<br/>Análisis R/O + Saneado NDA"]
+    SYS --> MKT["3. @marketing<br/>Playbook + Narrativa + Vídeo MP4"]
+    MKT --> GHP["4. GitHub Pages (previo)<br/>JGR Tech Lab (ES/EN + OG + Vídeo)"]
+    GHP --> LI["5. @linkedin<br/>Borrador + Vídeo nativo + Aprobación"]
+    LI -->|"aprobar ID"| PUB["6. Publicación en LinkedIn<br/>postUrl + Notificación WhatsApp"]
+    PUB --> ARC["7. Archivo automático<br/>docs/marketing/posts/POST-NNN"]
+```
+
+1. **Capa de análisis y saneado (`@sysadmin`):** inspecciona repositorios y arquitecturas en solo lectura, extrayendo stack, topología, seguridad y CI/CD, y elimina estrictamente cualquier dato interno, secreto, IP privada, puerto o referencia a directorios protegidos.
+2. **Capa editorial y multimedia (`@marketing`):** consulta [docs/marketing/PLAYBOOK.md](docs/marketing/PLAYBOOK.md) y el archivo histórico ([docs/marketing/posts/INDEX.md](docs/marketing/posts/INDEX.md)) para mantener voz personal directa, tono constructivo y lenguaje DevOps real, y produce la pieza adecuada:
+   - Diagrama técnico PNG (`1200×675`).
+   - Animación vertical GIF 4:5 (`800×1000`).
+   - **Vídeo animado MP4 narrado (`1080×1350`, H.264 + AAC)** sincronizado a locución natural.
+3. **Capa de publicación previa en GitHub Pages (`JGR Tech Lab`):** antes de publicar en redes, el artículo técnico completo se publica en el blog estático en GitHub Pages (`https://th3b1gbr0th3r.github.io/jgr-tech-lab/`, sin cookies ni rastreadores), con soporte **ES | EN**, tarjeta OpenGraph (`1200×630`) y reproductor HTML5 para el vídeo. La subida a GitHub usa autenticación temporal con el PAT autorizado (`GIT_ASKPASS`, sin persistir credenciales en `.git/config`).
+4. **Capa de publicación y archivo en LinkedIn (`@linkedin`):** crea/actualiza el borrador en `data/linkedin_drafts/` enlazando el artículo ya publicado en GitHub Pages, sube vídeos nativos por `/rest/videos` (subida multiparte con `ETag` + polling hasta `AVAILABLE`), exige siempre confirmación escrita (`aprobar <ID>`), devuelve el enlace directo permanente (`postUrl`) por CLI y WhatsApp, y dispara automáticamente el archivado correlativo `POST-NNN` en `docs/marketing/posts/` para reutilizar aprendizajes en futuras publicaciones.
+
+---
+
+## 6. Seguridad, privacidad y variables de entorno
 
 - **Prohibición de lectura del entorno del usuario:** el asistente nunca puede leer, inspeccionar ni imprimir las variables de entorno del usuario. `validateReadOnlyCommand` bloquea `env`, `printenv`, expansión `$VAR`, `awk ENVIRON`, `systemctl show -p Environment`, `/proc/*/environ`, `/etc/environment`, `.env`, `.bashrc`, `.profile`, `.zshrc`, `.git-credentials` y `.netrc`.
 - **Variables de entorno autorizadas para uso interno/opaco:**
   - `GEMINI_API` — API key de Google AI Studio (uso interno exclusivo en Node).
   - `LOGIN_ASISTENTE` — contraseña `sudo` (inyectada solo por `stdin` a `sudo -S -k` tras aprobación escrita).
-  - `ASISTENTE_GITHUB_USER`, `ASISTENTE_GITHUB_REPO`, `ASISTENTE_GITHUB_PAT` — autorizadas para operaciones Git/GitHub únicamente dentro de comandos aprobados por el usuario; nunca expuestas en comandos de solo lectura ni en logs.
-- **Redacción automática (`redactSecrets`):** `LOGIN_ASISTENTE`, `GEMINI_API`, `GEMINI_API_KEY` y `ASISTENTE_GITHUB_PAT` (en plano y URL-encoded) se sustituyen por `[REDACTED]` antes de llegar a Gemini, WhatsApp, CLI, `data/history.json` o `data/audit.log`.
+  - `ASISTENTE_GITHUB_USER`, `ASISTENTE_GITHUB_REPO`, `ASISTENTE_GITHUB_PAT` — autorizadas para operaciones Git/GitHub (incluida la publicación previa en GitHub Pages) únicamente dentro de operaciones aprobadas; nunca expuestas en comandos de solo lectura ni en logs.
+  - `LINKEDIN_CLIENT_ID`, `LINKEDIN_CLIENT_SECRET` — credenciales OAuth2 de LinkedIn (el token se guarda en `data/linkedin_token.json` con permisos `0600` e ignorado por Git).
+- **Redacción automática (`redactSecrets`):** `LOGIN_ASISTENTE`, `GEMINI_API`, `GEMINI_API_KEY`, `ASISTENTE_GITHUB_PAT` y `LINKEDIN_CLIENT_SECRET` (en plano y URL-encoded) se sustituyen por `[REDACTED]` antes de llegar a Gemini, WhatsApp, CLI, `data/history.json` o `data/audit.log`.
+- **Auditoría previa a commit:** ejecutar `node scripts/check-secrets.js` antes de cualquier `git push` para verificar 0 filtraciones.
 - **Directorios protegidos:** `/home/jgonzalezr/molins` (y `~/molins`) es estrictamente inmutable y no legible: bloqueado en el prompt, en `@sysadmin`, en `validateReadOnlyCommand` y en `executeApprovedCommand`.
-- **Archivos excluidos de Git (`.gitignore`):** `node_modules/`, `data/` (sesión WhatsApp `auth_info/`, `history.json`, `MEMORY.md`, `audit.log`, `asistente.sock`), `.env` y credenciales/tokens nunca se suben al repositorio.
+- **Archivos excluidos de Git (`.gitignore`):** `node_modules/`, `data/` (sesión WhatsApp `auth_info/`, `history.json`, `MEMORY.md`, `audit.log`, `asistente.sock`, `linkedin_token.json`, `linkedin_drafts/`), `tmp/`, `.env` y credenciales/tokens nunca se suben al repositorio.
 
 ---
 
-## 6. Instalación inicial y vinculación de WhatsApp
+## 7. Instalación inicial y vinculación de WhatsApp
 
 1. **Instalar dependencias:**
    ```bash
@@ -236,7 +270,7 @@ asistente --standalone /agentes
 
 ---
 
-## 7. Añadir nuevos agentes especialistas
+## 8. Añadir nuevos agentes especialistas
 
 1. Crea `src/agents/<nombre>.js` exportando `{ id, name, description, capabilities, getSystemInstruction(), functionDeclarations, handleToolCall(call, ctx) }`.
 2. Regístralo en `createDefaultRegistry()` dentro de [src/agents/index.js](src/agents/index.js).
@@ -246,5 +280,7 @@ asistente --standalone /agentes
 
 - [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md) — Arquitectura interna, protocolo IPC, seguridad y contrato de agentes.
 - [docs/OPERACION.md](docs/OPERACION.md) — Variables de entorno, gestión de `systemd --user`, uso diario y resolución de problemas.
-- [docs/ROADMAP.md](docs/ROADMAP.md) — Hoja de ruta (`@sysadmin`, próxima Fase 2 `@gmail`, playbooks y despliegue Docker/VPS).
+- [docs/marketing/PLAYBOOK.md](docs/marketing/PLAYBOOK.md) — Playbook editorial de `@marketing`, recetas de vídeo/diagramas y pipeline de arquitecturas propias.
+- [docs/marketing/posts/INDEX.md](docs/marketing/posts/INDEX.md) — Archivo numerado (`POST-NNN`) de publicaciones reutilizables.
+- [docs/ROADMAP.md](docs/ROADMAP.md) — Hoja de ruta (`@sysadmin`, `@marketing`, `@linkedin`, próxima Fase `@gmail` y despliegue Docker/VPS).
 - [docs/BITACORA.md](docs/BITACORA.md) — Registro cronológico de evolución técnica y correcciones.

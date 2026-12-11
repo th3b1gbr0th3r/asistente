@@ -4,6 +4,46 @@ import { config } from './config.js';
 import { redactSecrets, registerRuntimeSecret, writeAuditLog } from './security.js';
 
 const DEFAULT_TIMEOUT_MS = 20000;
+export const LINKEDIN_ACTIVITY_FALLBACK_URL = 'https://www.linkedin.com/in/me/recent-activity/all/';
+
+function extractPostUrn(res, resText) {
+  const headerUrn =
+    res.headers?.get?.('x-restli-id') ||
+    res.headers?.get?.('x-linkedin-id') ||
+    '';
+  if (headerUrn) return String(headerUrn).trim();
+  if (resText) {
+    try {
+      const parsed = JSON.parse(resText);
+      if (parsed?.id) return String(parsed.id).trim();
+    } catch {
+      // ignore non-JSON body
+    }
+  }
+  return '';
+}
+
+export function buildLinkedInPostUrl(postUrn) {
+  const urn = String(postUrn || '').trim();
+  return urn
+    ? `https://www.linkedin.com/feed/update/${urn}/`
+    : LINKEDIN_ACTIVITY_FALLBACK_URL;
+}
+export const LINKEDIN_MAX_POST_CHARS = 3000;
+export const LINKEDIN_MAX_IMAGES = 20;
+
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+};
+
+export function detectImageContentType(filePath = '') {
+  const ext = path.extname(String(filePath || '')).toLowerCase();
+  return IMAGE_MIME_BY_EXT[ext] || 'image/png';
+}
 
 export function buildLinkedInAuthUrl({
   clientId = process.env.LINKEDIN_CLIENT_ID || config.linkedinClientId,
@@ -145,7 +185,7 @@ function restHeaders(accessToken) {
 }
 
 export async function uploadLinkedInImage(
-  { accessToken, personUrn, imageBuffer },
+  { accessToken, personUrn, imageBuffer, contentType = 'image/png' },
   fetchImpl = fetch
 ) {
   const initRes = await fetchImpl('https://api.linkedin.com/rest/images?action=initializeUpload', {
@@ -174,7 +214,7 @@ export async function uploadLinkedInImage(
     method: 'PUT',
     headers: {
       Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'image/png',
+      'Content-Type': contentType,
     },
     body: imageBuffer,
     signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
@@ -182,19 +222,161 @@ export async function uploadLinkedInImage(
 
   if (!putRes.ok) {
     const putText = await putRes.text().catch(() => '');
-    throw new Error(`Error subiendo binario PNG a LinkedIn (${putRes.status}): ${redactSecrets(putText)}`);
+    throw new Error(`Error subiendo imagen a LinkedIn (${putRes.status}): ${redactSecrets(putText)}`);
   }
 
   return imageUrn;
+}
+
+function normalizeImageEntries({ imagePath = null, imagePaths = null, images = null, altText = '' }) {
+  const rawList = [];
+  if (Array.isArray(images) && images.length > 0) {
+    for (const item of images) {
+      if (typeof item === 'string') {
+        rawList.push({ path: item, altText: '' });
+      } else if (item && typeof item === 'object' && item.path) {
+        rawList.push({ path: item.path, altText: item.altText || '' });
+      }
+    }
+  } else if (Array.isArray(imagePaths) && imagePaths.length > 0) {
+    for (const p of imagePaths) {
+      if (typeof p === 'string' && p.trim()) {
+        rawList.push({ path: p.trim(), altText: '' });
+      }
+    }
+  } else if (imagePath) {
+    rawList.push({ path: imagePath, altText });
+  }
+
+  return rawList.map((entry, idx) => ({
+    path: String(entry.path || '').trim(),
+    altText: redactSecrets(
+      String(entry.altText || altText || `Imagen ${idx + 1}`).trim()
+    ).slice(0, 300),
+  }));
+}
+
+export async function uploadLinkedInVideo(
+  {
+    accessToken,
+    personUrn,
+    videoBuffer,
+    pollIntervalMs = 2000,
+    maxPollAttempts = 30,
+  },
+  fetchImpl = fetch
+) {
+  const initRes = await fetchImpl('https://api.linkedin.com/rest/videos?action=initializeUpload', {
+    method: 'POST',
+    headers: restHeaders(accessToken),
+    body: JSON.stringify({
+      initializeUploadRequest: {
+        owner: personUrn,
+        fileSizeBytes: videoBuffer.length,
+        uploadCaptions: false,
+        uploadThumbnail: false,
+      },
+    }),
+    signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+  });
+
+  const initText = await initRes.text();
+  if (!initRes.ok) {
+    throw new Error(`Error inicializando subida de vídeo (${initRes.status}): ${redactSecrets(initText)}`);
+  }
+  const initData = JSON.parse(initText);
+  const videoUrn = initData?.value?.video;
+  const instructions = initData?.value?.uploadInstructions;
+  if (!videoUrn || !Array.isArray(instructions) || instructions.length === 0) {
+    throw new Error('LinkedIn no devolvió instrucciones válidas de subida de vídeo.');
+  }
+
+  const uploadedPartIds = [];
+  for (const part of instructions) {
+    const start = Number(part.firstByte || 0);
+    const end = Number(part.lastByte ?? videoBuffer.length - 1);
+    const chunk = videoBuffer.subarray(start, end + 1);
+    const putRes = await fetchImpl(part.uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+      },
+      body: chunk,
+      signal: AbortSignal.timeout(60000),
+    });
+    if (!putRes.ok) {
+      const putText = await putRes.text().catch(() => '');
+      throw new Error(`Error subiendo parte de vídeo a LinkedIn (${putRes.status}): ${redactSecrets(putText)}`);
+    }
+    const etag = String(putRes.headers?.get?.('etag') || putRes.headers?.get?.('ETag') || '')
+      .replace(/^"|"$/g, '')
+      .trim();
+    if (!etag) {
+      throw new Error('LinkedIn no devolvió ETag tras subir una parte del vídeo.');
+    }
+    uploadedPartIds.push(etag);
+  }
+
+  const finRes = await fetchImpl('https://api.linkedin.com/rest/videos?action=finalizeUpload', {
+    method: 'POST',
+    headers: restHeaders(accessToken),
+    body: JSON.stringify({
+      finalizeUploadRequest: {
+        video: videoUrn,
+        uploadToken: initData?.value?.uploadToken || '',
+        uploadedPartIds,
+      },
+    }),
+    signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+  });
+  if (!finRes.ok) {
+    const finText = await finRes.text().catch(() => '');
+    throw new Error(`Error finalizando subida de vídeo (${finRes.status}): ${redactSecrets(finText)}`);
+  }
+
+  // Poll until LinkedIn finishes transcoding the video (status === AVAILABLE)
+  const encodedUrn = encodeURIComponent(videoUrn);
+  for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
+    const stRes = await fetchImpl(`https://api.linkedin.com/rest/videos/${encodedUrn}`, {
+      method: 'GET',
+      headers: restHeaders(accessToken),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+    });
+    if (stRes.ok) {
+      const stText = await stRes.text();
+      try {
+        const stData = JSON.parse(stText);
+        const status = String(stData?.status || '').toUpperCase();
+        if (status === 'AVAILABLE') {
+          return videoUrn;
+        }
+        if (status === 'PROCESSING_FAILED') {
+          throw new Error('LinkedIn falló al procesar el vídeo (PROCESSING_FAILED).');
+        }
+      } catch (err) {
+        if (err.message.includes('PROCESSING_FAILED')) throw err;
+      }
+    }
+    if (attempt < maxPollAttempts - 1 && pollIntervalMs > 0) {
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+  }
+
+  return videoUrn;
 }
 
 export async function publishLinkedInPost(
   {
     text,
     imagePath = null,
+    imagePaths = null,
+    images = null,
+    videoPath = null,
+    videoTitle = 'Vídeo de demostración',
     altText = 'Diagrama de arquitectura técnica',
     visibility = 'PUBLIC',
     tokenPath = config.linkedinTokenPath,
+    videoPollIntervalMs = 2000,
   },
   fetchImpl = fetch
 ) {
@@ -214,21 +396,89 @@ export async function publishLinkedInPost(
   if (!safeCommentary) {
     throw new Error('El texto del post de LinkedIn está vacío.');
   }
+  if (safeCommentary.length > LINKEDIN_MAX_POST_CHARS) {
+    throw new Error(
+      `El texto del post supera el límite de LinkedIn (${safeCommentary.length}/${LINKEDIN_MAX_POST_CHARS} caracteres).`
+    );
+  }
 
-  let imageUrn = null;
-  if (imagePath) {
-    if (!fs.existsSync(imagePath)) {
-      throw new Error(`No existe la imagen adjunta: ${imagePath}`);
+  let contentBlock = {};
+  let hasVideo = false;
+  const uploadedImages = [];
+
+  if (videoPath) {
+    if (!fs.existsSync(videoPath)) {
+      throw new Error(`No existe el vídeo adjunto: ${videoPath}`);
     }
-    const imageBuffer = fs.readFileSync(imagePath);
-    imageUrn = await uploadLinkedInImage(
+    const videoBuffer = fs.readFileSync(videoPath);
+    const videoUrn = await uploadLinkedInVideo(
       {
         accessToken: token.accessToken,
         personUrn: token.personUrn,
-        imageBuffer,
+        videoBuffer,
+        pollIntervalMs: videoPollIntervalMs,
       },
       fetchImpl
     );
+    hasVideo = true;
+    contentBlock = {
+      content: {
+        media: {
+          id: videoUrn,
+          title: redactSecrets(String(videoTitle || 'Vídeo técnico')).slice(0, 200),
+        },
+      },
+    };
+  } else {
+    const imageEntries = normalizeImageEntries({ imagePath, imagePaths, images, altText });
+    if (imageEntries.length > LINKEDIN_MAX_IMAGES) {
+      throw new Error(
+        `LinkedIn permite como máximo ${LINKEDIN_MAX_IMAGES} imágenes por publicación (recibidas: ${imageEntries.length}).`
+      );
+    }
+
+    for (const entry of imageEntries) {
+      if (!fs.existsSync(entry.path)) {
+        throw new Error(`No existe la imagen adjunta: ${entry.path}`);
+      }
+      const imageBuffer = fs.readFileSync(entry.path);
+      const contentType = detectImageContentType(entry.path);
+      const imageUrn = await uploadLinkedInImage(
+        {
+          accessToken: token.accessToken,
+          personUrn: token.personUrn,
+          imageBuffer,
+          contentType,
+        },
+        fetchImpl
+      );
+      uploadedImages.push({
+        id: imageUrn,
+        altText: entry.altText,
+      });
+    }
+
+    if (uploadedImages.length === 1) {
+      contentBlock = {
+        content: {
+          media: {
+            id: uploadedImages[0].id,
+            altText: uploadedImages[0].altText,
+          },
+        },
+      };
+    } else if (uploadedImages.length > 1) {
+      contentBlock = {
+        content: {
+          multiImage: {
+            images: uploadedImages.map((img) => ({
+              id: img.id,
+              altText: img.altText,
+            })),
+          },
+        },
+      };
+    }
   }
 
   const payload = {
@@ -242,16 +492,7 @@ export async function publishLinkedInPost(
     },
     lifecycleState: 'PUBLISHED',
     isReshareDisabledByAuthor: false,
-    ...(imageUrn
-      ? {
-          content: {
-            media: {
-              id: imageUrn,
-              altText: redactSecrets(String(altText || 'Diagrama de arquitectura')).slice(0, 300),
-            },
-          },
-        }
-      : {}),
+    ...contentBlock,
   };
 
   const res = await fetchImpl('https://api.linkedin.com/rest/posts', {
@@ -266,11 +507,13 @@ export async function publishLinkedInPost(
     throw new Error(`Error publicando en LinkedIn (${res.status}): ${redactSecrets(resText)}`);
   }
 
-  const postUrn = res.headers?.get?.('x-restli-id') || '';
-  const postUrl = postUrn ? `https://www.linkedin.com/feed/update/${postUrn}/` : null;
+  const postUrn = extractPostUrn(res, resText);
+  const postUrl = buildLinkedInPostUrl(postUrn);
 
   writeAuditLog('linkedin_post_published', {
-    hasImage: Boolean(imageUrn),
+    hasImage: uploadedImages.length > 0,
+    hasVideo,
+    imageCount: uploadedImages.length,
     visibility: payload.visibility,
     postUrn: postUrn || undefined,
     textLength: safeCommentary.length,
@@ -280,6 +523,8 @@ export async function publishLinkedInPost(
     ok: true,
     postUrn,
     postUrl,
-    hasImage: Boolean(imageUrn),
+    hasImage: uploadedImages.length > 0,
+    hasVideo,
+    imageCount: uploadedImages.length,
   };
 }

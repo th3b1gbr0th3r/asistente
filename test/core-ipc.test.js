@@ -73,16 +73,18 @@ function createFakeAgent() {
 test('AgentRegistry registers default sysadmin and linkedin agents and prevents duplicate tool names', () => {
   const registry = createDefaultRegistry();
   const agents = registry.list();
-  assert.equal(agents.length, 2);
+  assert.equal(agents.length, 3);
   assert.deepEqual(
     agents.map((a) => a.id),
-    ['sysadmin', 'linkedin']
+    ['sysadmin', 'linkedin', 'marketing']
   );
   assert.ok(agents[0].tools.includes('lock_screen'));
   assert.ok(agents[0].tools.includes('run_readonly_command'));
   assert.ok(agents[0].tools.includes('propose_admin_command'));
   assert.ok(agents[1].tools.includes('linkedin_create_draft'));
   assert.ok(agents[1].tools.includes('linkedin_propose_publish'));
+  assert.ok(agents[2].tools.includes('marketing_list_posts'));
+  assert.ok(agents[2].tools.includes('marketing_get_playbook'));
 
   const custom = new AgentRegistry();
   custom.register({

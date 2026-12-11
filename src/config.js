@@ -59,6 +59,9 @@ export const config = {
   linkedinApiVersion: process.env.LINKEDIN_API_VERSION || '202611',
   linkedinTokenPath: path.join(ROOT_DIR, 'data', 'linkedin_token.json'),
   linkedinDraftsDir: path.join(ROOT_DIR, 'data', 'linkedin_drafts'),
+  marketingDir: path.join(ROOT_DIR, 'docs', 'marketing'),
+  marketingPostsDir: path.join(ROOT_DIR, 'docs', 'marketing', 'posts'),
+  marketingPlaybookPath: path.join(ROOT_DIR, 'docs', 'marketing', 'PLAYBOOK.md'),
   authorizedEnvVars: AUTHORIZED_ENV_VARS,
 
   // Bot behavior
