@@ -4,6 +4,8 @@ Guía viva y base de conocimiento reutilizable mantenida por `@marketing` para d
 
 Todas las publicaciones finalizadas se archivan automáticamente con numeración correlativa en [posts/INDEX.md](./posts/INDEX.md) (`POST-001`, `POST-002`, `POST-003`, ...).
 
+Todos los incidentes y lecciones aprendidas se documentan de forma permanente en [APRENDIZAJES.md](./APRENDIZAJES.md).
+
 ---
 
 ## 1. Principios editoriales (qué funciona de verdad)
@@ -18,6 +20,17 @@ Todas las publicaciones finalizadas se archivan automáticamente con numeración
 6. **Enlace directo obligatorio:** tras cada publicación, entregar siempre `postUrl` al usuario (en CLI y WhatsApp) y archivar la ficha numerada `POST-NNN`.
 7. **Tono positivo, humano y pro-ingeniería (regla clave de LinkedIn):** nunca sonar contra los programadores ni a «sustituir equipos técnicos». El cierre debe ser cercano, constructivo y fácil de entender: **la IA está para ayudarnos a resolver problemas reales y mejorar cómo trabajamos cada día**. Evitar aforismos abstractos o excesivamente técnicos en el cierre final.
 8. **Voz personal directa (sin anunciar «asistente» gestionando el perfil):** en LinkedIn publica siempre directamente Jordi en primera persona; no incluir avisos de que un asistente o bot gestiona el perfil para preservar la cercanía y la confianza con la audiencia.
+9. **Coherencia estricta de idioma (`1 post = 1 idioma`):**
+   - Si el vídeo es en inglés, el texto y el enlace son 100 % en inglés.
+   - Si el vídeo es en español, el texto y el enlace son 100 % en español.
+   - **Nunca** mezclar vídeo en inglés con texto en español ni doblar el texto en dos idiomas dentro del mismo post de LinkedIn.
+10. **Separación estricta `DEV` (GitHub Pages) → `PRD` (LinkedIn):**
+    - GitHub Pages (`JGR Tech Lab`) y la vista previa del borrador funcionan como entorno `DEV / staging` para validar artículo, OG, vídeo y texto antes de promocionar a `PRD` (LinkedIn).
+    - **Prohibido republicar automáticamente en `PRD`** tras detectar un fallo: primero se corrige y valida en `DEV` y se espera una nueva confirmación explícita de Jordi.
+11. **Lenguaje 100 % DevOps y prevención de truncado en LinkedIn:**
+    - Usar lenguaje real de ingeniería (*parcheo automático / auto-patching / CVE patching*), evitando jerga corporativa (*remediación / remediation*).
+    - Mantener el escape *Little Text Format* activo en `src/linkedin-client.js` (`escapeLinkedInCommentary`) y evitar paréntesis en la línea 1 del gancho.
+12. **Memoria obligatoria de aprendizajes:** cada fallo, ajuste o mejora de proceso se documenta siempre en [APRENDIZAJES.md](./APRENDIZAJES.md).
 
 ---
 

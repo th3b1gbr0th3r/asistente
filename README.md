@@ -63,7 +63,7 @@ flowchart TD
 | `src/agents/linkedin.js` | Agente especialista `@linkedin` para redactar/actualizar borradores anonimizados, adjuntar diagramas PNG, GIFs o **vídeos MP4 nativos**, enviar vistas previas, publicar/eliminar tras `aprobar <ID>`, devolver siempre `postUrl` y archivar automáticamente `POST-NNN`. |
 | `src/diagram-renderer.js` | Renderizador local SVG→PNG (`1200×675`, 8-bit) de diagramas de arquitectura para LinkedIn. |
 | `src/linkedin-client.js` | Cliente OAuth2 + API REST oficial de LinkedIn (subida de imágenes, subida multiparte de vídeos nativos `/rest/videos` con `ETag` y polling, publicación y borrado en perfil personal). |
-| `docs/marketing/` | Base de conocimiento editorial viva: `PLAYBOOK.md` (reglas, recetas de vídeo y pipeline), `PENDIENTES.md` y archivo correlativo `posts/INDEX.md` (`POST-001`, `POST-002`, ...). |
+| `docs/marketing/` | Base de conocimiento editorial viva: `PLAYBOOK.md` (reglas, coherencia de idioma y recetas), `APRENDIZAJES.md` (post-mortems e incidentes), `PENDIENTES.md` y archivo correlativo `posts/INDEX.md` (`POST-001`, `POST-002`, ...). |
 | `scripts/linkedin-auth.js` | Script de un solo uso (`npm run linkedin:auth`) para completar OAuth2 local y guardar `data/linkedin_token.json` (`0600`). |
 | `scripts/check-secrets.js` | Auditoría previa a commit para detectar posibles secretos, credenciales o rutas restringidas antes de subir cambios a GitHub. |
 | `src/security.js` | Lista blanca de comandos de solo lectura, validadores por subcomando, bloqueo de `/home/jgonzalezr/molins` y entorno del usuario, `ApprovalStore` (códigos hex de 4 caracteres con TTL), `redactSecrets` y `writeAuditLog`. |
@@ -225,8 +225,8 @@ flowchart LR
    - Diagrama técnico PNG (`1200×675`).
    - Animación vertical GIF 4:5 (`800×1000`).
    - **Vídeo animado MP4 narrado (`1080×1350`, H.264 + AAC)** sincronizado a locución natural.
-3. **Capa de publicación previa en GitHub Pages (`JGR Tech Lab`):** antes de publicar en redes, el artículo técnico completo se publica en el blog estático en GitHub Pages (`https://th3b1gbr0th3r.github.io/jgr-tech-lab/`, sin cookies ni rastreadores), con soporte **ES | EN**, tarjeta OpenGraph (`1200×630`) y reproductor HTML5 para el vídeo. La subida a GitHub usa autenticación temporal con el PAT autorizado (`GIT_ASKPASS`, sin persistir credenciales en `.git/config`).
-4. **Capa de publicación y archivo en LinkedIn (`@linkedin`):** crea/actualiza el borrador en `data/linkedin_drafts/` enlazando el artículo ya publicado en GitHub Pages, sube vídeos nativos por `/rest/videos` (subida multiparte con `ETag` + polling hasta `AVAILABLE`), exige siempre confirmación escrita (`aprobar <ID>`), devuelve el enlace directo permanente (`postUrl`) por CLI y WhatsApp, y dispara automáticamente el archivado correlativo `POST-NNN` en `docs/marketing/posts/` para reutilizar aprendizajes en futuras publicaciones.
+3. **Capa `DEV / staging` — Publicación previa en GitHub Pages (`JGR Tech Lab`):** antes de tocar producción (`LinkedIn`), el artículo técnico completo se publica y valida en el blog estático en GitHub Pages (`https://th3b1gbr0th3r.github.io/jgr-tech-lab/`, sin cookies ni rastreadores), con versión **ES** y **EN**, tarjeta OpenGraph (`1200×630`) y reproductor HTML5 para el vídeo. La subida a GitHub usa autenticación temporal con el PAT autorizado (`GIT_ASKPASS`, sin persistir credenciales en `.git/config`).
+4. **Capa `PRD` — Publicación controlada y archivo en LinkedIn (`@linkedin`):** solo tras validar en `DEV`, crea/actualiza el borrador en `data/linkedin_drafts/` manteniendo **coherencia estricta de idioma (`1 post = 1 idioma`: texto, vídeo y enlace en el mismo idioma, sin mezclar ni doblar idiomas)**, escapa automáticamente el formato *Little Text Format* en `src/linkedin-client.js`, sube vídeos nativos por `/rest/videos` (multiparte con `ETag` + polling hasta `AVAILABLE`), exige siempre confirmación escrita (`aprobar <ID>`) —sin republicaciones automáticas en caso de error—, devuelve el enlace directo permanente (`postUrl`) por CLI/WhatsApp y archiva automáticamente `POST-NNN` en `docs/marketing/posts/`. Todo incidente o mejora queda registrado en [docs/marketing/APRENDIZAJES.md](docs/marketing/APRENDIZAJES.md).
 
 ---
 
@@ -280,7 +280,8 @@ flowchart LR
 
 - [docs/ARQUITECTURA.md](docs/ARQUITECTURA.md) — Arquitectura interna, protocolo IPC, seguridad y contrato de agentes.
 - [docs/OPERACION.md](docs/OPERACION.md) — Variables de entorno, gestión de `systemd --user`, uso diario y resolución de problemas.
-- [docs/marketing/PLAYBOOK.md](docs/marketing/PLAYBOOK.md) — Playbook editorial de `@marketing`, recetas de vídeo/diagramas y pipeline de arquitecturas propias.
+- [docs/marketing/PLAYBOOK.md](docs/marketing/PLAYBOOK.md) — Playbook editorial de `@marketing`, reglas de idioma, recetas de vídeo/diagramas y pipeline `DEV → PRD`.
+- [docs/marketing/APRENDIZAJES.md](docs/marketing/APRENDIZAJES.md) — Registro permanente de incidentes, post-mortems y reglas aprendidas.
 - [docs/marketing/posts/INDEX.md](docs/marketing/posts/INDEX.md) — Archivo numerado (`POST-NNN`) de publicaciones reutilizables.
 - [docs/ROADMAP.md](docs/ROADMAP.md) — Hoja de ruta (`@sysadmin`, `@marketing`, `@linkedin`, próxima Fase `@gmail` y despliegue Docker/VPS).
 - [docs/BITACORA.md](docs/BITACORA.md) — Registro cronológico de evolución técnica y correcciones.
